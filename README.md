@@ -9,6 +9,12 @@ storefront credentials or edits Heroic data. The date shown is the cache
 file's modification date. Refresh rereads disk, so refresh Heroic first
 if a title or installation is missing. A cache can outlive the launcher.
 
+[Download the Alpha 2 plugin ZIP](https://github.com/MatthewJohnstonDev/decky-heroic-integration/releases/download/v0.1.0-alpha.2/decky-heroic-integration.zip)
+or [check all releases](https://github.com/MatthewJohnstonDev/decky-heroic-integration/releases)
+for newer builds. GitHub's `latest` link skips prereleases. In **Assets**, choose
+`decky-heroic-integration.zip` and leave it zipped for Decky. The automatic
+source code archives lack the compiled panel.
+
 ### Try one installed game
 
 1. On a Steam Deck or SteamOS PC with Decky Loader, launch a game from the

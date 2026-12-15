@@ -98,3 +98,14 @@ jobs:
             if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
             gh release create "$TAG" "$asset" --verify-tag --title "$TAG" --notes-from-tag "${flags[@]}"
           fi
+
+      - name: Verify public plugin download
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          file=decky-heroic-integration.zip
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG/$file"
+          curl --fail --location --silent --show-error --retry 4 --retry-all-errors \
+            --output "$RUNNER_TEMP/$file" "$url"
+          cmp "build/$file" "$RUNNER_TEMP/$file"
+          echo "[Download $TAG]($url)" >> "$GITHUB_STEP_SUMMARY"
