@@ -1,13 +1,28 @@
 # decky-heroic-integration
 Seamlessly integrate Heroic Games Launcher into Steam Gaming Mode, with native library browsing, enriched game metadata and unified game management. Make games owned through Epic, GOG and Amazon feel like native Steam games, whilst retaining Heroic as the underlying launcher and source of truth.
 
-## Alpha 2 · Quick Access library
+## Current features (Phases 1–3)
 
-This alpha adds a Quick Access panel. It reads the Heroic Flatpak's local
-Epic, GOG and Amazon snapshots, with installed games first. It never reads
-storefront credentials or edits Heroic data. The date shown is the cache
-file's modification date. Refresh rereads disk, so refresh Heroic first
-if a title or installation is missing. A cache can outlive the launcher.
+- **Heroic adapter (read-only)**: Reads Heroic Flatpak (or native config fallback) Epic, GOG, and Amazon local `store_cache` snapshots with symlink/size safety checks. Never reads storefront credentials, tokens, or writes Heroic databases.
+- **Native Steam Library (test build)**
+  Synced games appear in All Games. Installed follows Heroic’s install manifests.
+  Steam’s Game Info uses the matched release for its Store Page and native
+  compatibility dialog. Steam Deck, SteamOS, Steam Machine and Steam Frame
+  each use Valve’s own rating and checks when available. Play still uses the
+  local shortcut. Existing ProtonDB and HLTB widgets can use the matched ID.
+  Match and artwork controls remain in the plugin.
+- **Full-screen Gaming Mode Library (`/heroic-library`) & Quick Access panel**:
+  - Open **Heroic Library** from the Quick Access panel for a controller-friendly portrait card grid, Installed / Not Installed / All tabs, store filter pills (Epic, GOG, Amazon), search, sorting (Installed first, A–Z, Z–A, Steam Reviews, ProtonDB), and rich Game Detail views.
+  - Browse uninstalled games without shortcut spam; create or reuse non-Steam shortcuts explicitly by Heroic launch identity (`runner` + `appName`).
+  - Optional automatic or on-demand Steam shortcut artwork sync (grid capsule, hero banner, logo) using feature-detected `SetCustomArtworkForApp`.
+  - Honest **Open Heroic to Install** fallback for uninstalled games while install/download management remains delegated to Heroic.
+- **Steam identity matching & metadata enrichment**:
+  - Keeps three identities strictly separate: **Heroic game key** (`runner:app_name`), local **Steam shortcut ID**, and optional public **Steam Store AppID**.
+  - Conservative matching rejects DLC/demos/soundtracks and guards against silent remaster/VR/collection/sequel mismatches; ambiguous titles remain unresolved until confirmed manually.
+  - **Manual Steam Match modal** lets you search the Steam catalogue, pick a release, or explicitly mark a title unmatched. Manual choices are persisted in SQLite and never overwritten on refresh.
+  - Enriches matched titles with public Steam descriptions, screenshots, user review summaries, Steam Deck compatibility notes, and ProtonDB tiers in a bounded SQLite cache — clearly labeled as Steam-release information and never claiming Steam achievements or Steam cloud saves.
+- **Read-only interoperability bridge**:
+  - Exposes a frozen, non-invasive `window.__HEROIC_INTEGRATION__` API (`version: 1`) with `getSteamAppIdForShortcut(shortcutId)`, `getEntryForShortcut(shortcutId)`, `getAllShortcutMappings()`, and `subscribe(listener)` so companion Decky plugins can optionally look up Steam catalogue IDs for Heroic shortcuts without conflicting UI patches.
 
 [Download the Alpha 2 plugin ZIP](https://github.com/MatthewJohnstonDev/decky-heroic-integration/releases/download/v0.1.0-alpha.2/decky-heroic-integration.zip)
 or [check all releases](https://github.com/MatthewJohnstonDev/decky-heroic-integration/releases)
@@ -31,9 +46,9 @@ source code archives lack the compiled panel.
    Flatpak Heroic query URLs by runner and product ID. Wrapper scripts,
    older path URLs and customised flags before the Flatpak ID may be missed.
 5. Choose **Open Steam game page**. Verify the correct non-Steam game opens.
-   Find its card under Library → Non-Steam and check focus, A and Back.
-   This tests Steam's own card and page. Embedding a native card inside the
-   plugin remains a separate experiment.
+   Find the card under All Games and Installed with native integration enabled.
+   Open Game Info and confirm that Store Page opens the matched game and
+   Deck compatibility details show individual checks. Check focus, A and Back.
 6. Choose **Play through Heroic**. Confirm the game starts without another
    sign-in, open the Steam overlay and test controller input. A launch request
    alone does not confirm the game started.
@@ -60,8 +75,8 @@ Flatpak launch, overlay, native cards and restart persistence need device testin
   informed the Flatpak arguments. New entries omit the sandbox-disabling flag.
   [Decky Heroic](https://github.com/fmenezes/decky-heroic/tree/e467045)
   was a reference for cache layouts and Steam runtime calls.
-- No Steam Store matching, bulk import, direct shortcuts.vdf writes, global
-  library patches or installation controls in this build.
+- Bulk sync is opt-in. Cleanup uses the recorded ownership flag to remove only
+  plugin-created shortcuts. The plugin does not edit `shortcuts.vdf` directly.
 
 ## Releases
 
