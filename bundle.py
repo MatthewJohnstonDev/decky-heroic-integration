@@ -12,6 +12,7 @@ STATIC_FILES = (
     "main.py",
     "dist/index.js",
     "README.md",
+    "MAINTENANCE.md",
     "LICENSE",
 )
 

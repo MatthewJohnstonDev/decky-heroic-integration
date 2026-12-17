@@ -1,10 +1,11 @@
+import asyncio
 import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
 
-from main import snapshot
+from main import Plugin, snapshot
 from py_modules.heroic import FLATPAK_CACHE, detect_capabilities
 
 
@@ -17,6 +18,37 @@ class CacheTests(unittest.TestCase):
     def write(self, runner, rows):
         field = "games" if runner == "gog" else "library"
         (self.root / f"{runner}_library.json").write_text(json.dumps({field: rows}))
+
+    def test_installation_state_only_returns_safe_live_fields(self):
+        config = self.root / "heroic"
+        def write(path, data):
+            file = config / path
+            file.parent.mkdir(exist_ok=True, parents=True)
+            file.write_text(json.dumps(data))
+        write("legendaryConfig/legendary/installed.json", {"Test": {"install_size": 2048}})
+        write("gog_store/installed.json", {"installed": [{"appName": "100"}]})
+        write("nile_config/nile/installed.json", [{"id": "100", "size": 4096}])
+        write("store/download-manager.json", {"queue": [
+            {"type": "install", "params": {"runner": "gog", "appName": "100", "path": "/private"}},
+            {"type": "update", "params": {"runner": "legendary", "appName": "Test"}},
+            {"type": "install", "params": {"runner": "gog", "appName": "gog-redist"}},
+            {"type": "install", "params": {"runner": "nile", "appName": "../bad"}},
+        ]})
+        plugin = Plugin(db_path=self.root / "plugin.db")
+        plugin._active_cache_dir = lambda: config / "store_cache"
+        state = asyncio.run(plugin.installation_state())
+        self.assertEqual(state["queued"], ["gog:100"])
+        self.assertNotIn("private", str(state))
+        self.assertEqual(state["installed"]["legendary:Test"]["installSizeBytes"], 2048)
+        self.assertEqual(state["installed"]["nile:100"]["installSizeBytes"], 4096)
+        self.assertIn("gog:100", state["installed"])
+        write("store_cache/gog_library.json", {"games": [{"app_name": "100", "title": "Test"}]})
+        self.assertFalse(snapshot(config / "store_cache")["games"][0]["installed"])
+        write("store/download-manager.json", {"queue": []})
+        self.assertTrue(snapshot(config / "store_cache")["games"][0]["installed"])
+        write("gog_store/installed.json", {})
+        write("nile_config/nile/installed.json", {})
+        self.assertEqual(asyncio.run(plugin.installation_state())["runners"], ["legendary"])
 
     def test_stores_and_duplicates(self):
         for runner in ("gog", "legendary", "nile"):
@@ -86,7 +118,8 @@ class CacheTests(unittest.TestCase):
         self.assertTrue(caps["flatpakDetected"])
         self.assertTrue(caps["stores"]["GOG"]["available"])
         self.assertFalse(caps["stores"]["Epic"]["available"])
-        self.assertEqual(caps["capabilities"]["installControl"], "heroic-handoff")
+        self.assertEqual(caps["capabilities"]["installControl"], "flatpak-runners")
+        self.assertTrue(caps["capabilities"]["downloadProgress"])
 
     def test_live_installed_manifests_override_stale_store_cache(self):
         cfg = self.root / "heroic"

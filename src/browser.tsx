@@ -1,3 +1,4 @@
+import { filterLibrary } from "./libraryFilter";
 import {
   ButtonItem,
   DropdownItem,
@@ -16,13 +17,6 @@ export const defaults = {
 };
 type Filters = typeof defaults;
 const size = 8;
-const fold = (s: string) =>
-  s.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
-const collator = new Intl.Collator(undefined, {
-  numeric: true,
-  sensitivity: "base",
-});
-
 export function Browser({
   games,
   filters,
@@ -37,25 +31,21 @@ export function Browser({
   busy: boolean;
 }) {
   const { query, store, state, order, page } = filters;
-  const results = useMemo(() => {
-    const words = fold(query.trim()).split(/\s+/);
-    return games
-      .filter((g) => {
-        if (store !== "All stores" && g.store !== store) return false;
-        if (state !== "All games" && g.installed !== (state === "Installed"))
-          return false;
-        const title = fold(g.title);
-        return words.every((w) => title.includes(w));
-      })
-      .sort((a, b) => {
-        if (order === "Installed first" && a.installed !== b.installed)
-          return a.installed ? -1 : 1;
-        return (
-          collator.compare(a.title, b.title) * (order === "Z–A" ? -1 : 1) ||
-          a.store.localeCompare(b.store)
-        );
-      });
-  }, [games, query, store, state, order]);
+  const results = useMemo(
+    () =>
+      filterLibrary(games, {
+        query,
+        store: store === "All stores" ? undefined : store,
+        installed: state === "All games" ? undefined : state === "Installed",
+        order:
+          order === "Installed first"
+            ? "installed"
+            : order === "Z–A"
+              ? "za"
+              : "az",
+      }),
+    [games, query, store, state, order],
+  );
   function change(values: Partial<Filters>) {
     update({ ...filters, page: 0, ...values });
   }
@@ -85,7 +75,10 @@ export function Browser({
       </PanelSectionRow>
     );
   }
-  const start = page * size;
+  const safePage = results.length
+    ? Math.min(page, Math.floor((results.length - 1) / size))
+    : 0;
+  const start = safePage * size;
   const end = Math.min(start + size, results.length);
   return (
     <>
@@ -111,7 +104,8 @@ export function Browser({
           ? `${start + 1}–${end} of ${results.length} games`
           : "No games match these filters."}
       </div>
-      {page > 0 && button("Previous page", () => change({ page: page - 1 }))}
+      {safePage > 0 &&
+        button("Previous page", () => change({ page: safePage - 1 }))}
       {results.slice(start, end).map((g) => (
         <PanelSectionRow key={g.runner + ":" + g.id}>
           <ButtonItem layout="below" disabled={busy} onClick={() => open(g)}>
@@ -133,7 +127,7 @@ export function Browser({
         </PanelSectionRow>
       ))}
       {end < results.length &&
-        button("Next page", () => change({ page: page + 1 }))}
+        button("Next page", () => change({ page: safePage + 1 }))}
     </>
   );
 }

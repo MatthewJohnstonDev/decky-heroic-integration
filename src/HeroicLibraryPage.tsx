@@ -1,3 +1,5 @@
+import { filterLibrary, type LibraryOrder } from "./libraryFilter";
+import { api } from "./api";
 import {
   DialogBody,
   DialogButton,
@@ -12,13 +14,12 @@ import {
 } from "@decky/ui";
 import { useEffect, useMemo, useState } from "react";
 import {
-  api,
   mergeBatchMappingsInSession,
   refreshLibrarySession,
   setPendingGameKey,
   updateSettingsInSession,
   useLibrarySession,
-} from "./api";
+} from "./session";
 import { GameDetailView } from "./GameDetailView";
 import { heroicKeyOf, type Host } from "./steam";
 import {
@@ -36,7 +37,6 @@ import type {
 
 type TabFilter = "all" | "installed" | "uninstalled";
 type StoreFilter = "All" | "Epic" | "GOG" | "Amazon";
-type SortOrder = "installed" | "az" | "za" | "reviews" | "protondb";
 
 const PROTON_RANK: Record<string, number> = {
   Native: 6,
@@ -46,14 +46,6 @@ const PROTON_RANK: Record<string, number> = {
   Bronze: 2,
   Borked: 1,
 };
-
-const fold = (s: string) =>
-  s.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
-
-const collator = new Intl.Collator(undefined, {
-  numeric: true,
-  sensitivity: "base",
-});
 
 function chunk<T>(items: T[], size: number): T[][] {
   const rows: T[][] = [];
@@ -89,6 +81,7 @@ function SettingsModal({
       await onSave(patch);
       setNote("Settings saved.");
     } catch {
+      setLocal(local);
       setNote("Could not save settings.");
     } finally {
       setBusy(false);
@@ -108,8 +101,17 @@ function SettingsModal({
     }
   }
 
+  const cancel = () => {
+    if (!busy) closeModal?.();
+  };
+
   return (
-    <ModalRoot closeModal={closeModal} onCancel={closeModal}>
+    <ModalRoot
+      closeModal={cancel}
+      onCancel={cancel}
+      bCancelDisabled={busy}
+      bDisableBackgroundDismiss={busy}
+    >
       <DialogHeader>Heroic Integration Settings & Diagnostics</DialogHeader>
       <DialogBody>
         {note && (
@@ -126,7 +128,7 @@ function SettingsModal({
         />
         <ToggleField
           label="Apply artwork when creating Steam shortcuts"
-          description="Syncs grid capsule, hero banner, and logo to new non-Steam shortcuts."
+          description="Syncs grid capsule, hero banner, logo, and header art to new non-Steam shortcuts."
           checked={local.autoApplyArtwork}
           disabled={busy}
           onChange={(v) => void apply({ autoApplyArtwork: v })}
@@ -157,8 +159,8 @@ function SettingsModal({
               {capabilities.nativeDetected ? "Yes" : "No"})
             </div>
             <div>
-              <strong>Install management:</strong> Delegated to Heroic (no direct DB
-              writes)
+              <strong>Install management:</strong> {capabilities.installMode === "flatpak"
+                ? "Background downloads using Heroic’s tools" : "Open Heroic to install"}
             </div>
             <div>
               <strong>Stores cached:</strong>{" "}
@@ -187,7 +189,8 @@ function SettingsModal({
           </DialogButton>
           <DialogButton
             style={{ width: "auto" }}
-            onClick={() => closeModal?.()}
+            disabled={busy}
+            onClick={cancel}
           >
             Close
           </DialogButton>
@@ -201,7 +204,7 @@ export function HeroicLibraryPage({ host }: { host: Host }) {
   const session = useLibrarySession();
   const [tab, setTab] = useState<TabFilter>(session.settings.defaultTab || "all");
   const [store, setStore] = useState<StoreFilter>("All");
-  const [order, setOrder] = useState<SortOrder>("installed");
+  const [order, setOrder] = useState<LibraryOrder>("installed");
   const [query, setQuery] = useState("");
   const [visibleCount, setVisibleCount] = useState(32);
   const [selected, setSelected] = useState<Game | null>(null);
@@ -210,7 +213,7 @@ export function HeroicLibraryPage({ host }: { host: Host }) {
 
   useEffect(() => {
     if (!session.loaded && !session.loading) {
-      void refreshLibrarySession(host, { scanShortcuts: true, loadSettings: true });
+      void refreshLibrarySession(host);
     }
   }, [session.loaded, session.loading]);
 
@@ -243,39 +246,15 @@ export function HeroicLibraryPage({ host }: { host: Host }) {
     return session.metadataSummaries[String(mapping.steamAppId)] ?? null;
   }
 
-  const filtered = useMemo(() => {
-    const words = fold(query.trim()).split(/\s+/).filter(Boolean);
-    return session.games
-      .filter((g) => {
-        if (tab === "installed" && !g.installed) return false;
-        if (tab === "uninstalled" && g.installed) return false;
-        if (store !== "All" && g.store !== store) return false;
-        if (words.length > 0) {
-          const hay = fold(`${g.title} ${g.developer || ""} ${g.store}`);
-          if (!words.every((w) => hay.includes(w))) return false;
-        }
-        return true;
-      })
-      .sort((a, b) => {
-        if (order === "installed" && a.installed !== b.installed) {
-          return a.installed ? -1 : 1;
-        }
-        if (order === "reviews") {
-          const ra = summaryFor(a)?.reviews?.percent ?? -1;
-          const rb = summaryFor(b)?.reviews?.percent ?? -1;
-          if (ra !== rb) return rb - ra;
-        }
-        if (order === "protondb") {
-          const pa = PROTON_RANK[summaryFor(a)?.protonDb?.tier || ""] ?? 0;
-          const pb = PROTON_RANK[summaryFor(b)?.protonDb?.tier || ""] ?? 0;
-          if (pa !== pb) return pb - pa;
-        }
-        return (
-          collator.compare(a.title, b.title) * (order === "za" ? -1 : 1) ||
-          a.store.localeCompare(b.store)
-        );
-      });
-  }, [session.games, session.mappings, session.metadataSummaries, tab, store, order, query]);
+  const filtered = useMemo(() => filterLibrary(session.games, {
+    query,
+    store: store === "All" ? undefined : store,
+    installed: tab === "all" ? undefined : tab === "installed",
+    order,
+    rank: order === "reviews" ? game => summaryFor(game)?.reviews?.percent ?? -1
+      : order === "protondb" ? game => PROTON_RANK[summaryFor(game)?.protonDb?.tier || ""] ?? 0
+      : undefined,
+  }), [session.games, session.mappings, session.metadataSummaries, tab, store, order, query]);
 
   const columns = Math.max(2, Math.min(6, session.settings.cardsPerRow || 4));
   const visibleGames = filtered.slice(0, visibleCount);
@@ -283,7 +262,7 @@ export function HeroicLibraryPage({ host }: { host: Host }) {
 
   async function handleRefresh() {
     setBatchNote("");
-    await refreshLibrarySession(host, { scanShortcuts: true, loadSettings: true });
+    await refreshLibrarySession(host);
   }
 
   async function handleMatchVisible() {
@@ -346,10 +325,11 @@ export function HeroicLibraryPage({ host }: { host: Host }) {
 
       {selected ? (
         <GameDetailView
+          key={heroicKeyOf(selected)}
           host={host}
-          game={selected}
-          initialMapping={session.mappings[heroicKeyOf(selected)] ?? null}
-          initialShortcutId={session.liveShortcuts[heroicKeyOf(selected)] ?? null}
+          game={session.games.find(g => heroicKeyOf(g) === heroicKeyOf(selected)) ?? selected}
+          mapping={session.mappings[heroicKeyOf(selected)] ?? null}
+          shortcutId={session.liveShortcuts[heroicKeyOf(selected)] ?? null}
           onBack={() => setSelected(null)}
           onLibraryRefresh={handleRefresh}
         />
@@ -466,7 +446,7 @@ export function HeroicLibraryPage({ host }: { host: Host }) {
                   { label: "Steam Reviews", data: "reviews" },
                   { label: "ProtonDB Tier", data: "protondb" },
                 ]}
-                onChange={(opt) => setOrder(opt.data as SortOrder)}
+                onChange={(opt) => setOrder(opt.data as LibraryOrder)}
               />
             </div>
             {(query || store !== "All" || tab !== "all" || order !== "installed") && (
@@ -496,7 +476,7 @@ export function HeroicLibraryPage({ host }: { host: Host }) {
                 const key = heroicKeyOf(g);
                 const summary = summaryFor(g);
                 const shortcutId =
-                  session.liveShortcuts[key] ?? session.mappings[key]?.shortcutId ?? null;
+                  session.liveShortcuts[key] ?? null;
                 const art =
                   summary?.gridImage ||
                   g.artSquare ||

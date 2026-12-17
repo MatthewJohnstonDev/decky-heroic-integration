@@ -1,6 +1,7 @@
 """Read Heroic's local library caches safely without touching credentials or tokens."""
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import os
@@ -20,6 +21,11 @@ INSTALLED_MANIFESTS: Dict[str, str] = {
     "gog": "gog_store/installed.json",
     "nile": "nile_config/nile/installed.json",
 }
+
+# Journal values other than the SHA-256 of a failed registration. Older
+# journals also used "" during a transfer, reconciled on backend startup.
+INSTALL_IN_PROGRESS = "running"
+UNREADABLE_REGISTRATION = ""
 
 SOURCES: Dict[str, Tuple[str, str]] = {
     "legendary": ("Epic", "library"),
@@ -199,17 +205,78 @@ def detect_capabilities(home: Path) -> Dict[str, Any]:
         "capabilities": {
             "readLibrary": flatpak_detected or native_detected,
             "launchViaSteamShortcut": flatpak_detected,
-            "installControl": "heroic-handoff",
+            "installControl": "flatpak-runners" if flatpak_detected else "heroic-handoff",
             "uninstallControl": "heroic-handoff",
-            "downloadProgress": False,
+            "downloadProgress": flatpak_detected,
         },
     }
 
 
-def _read_installed_manifests(cache_root: Path) -> Dict[str, Dict[str, Tuple[Optional[str], Optional[int]]]]:
+def _empty_target(path: Any, folder: str) -> bool:
+    """A pre-created, still-empty download folder isn't playable."""
+    # Check only the plugin's destination layout, not arbitrary Heroic paths.
+    if not isinstance(path, str) or not path.endswith(f"/Games/Heroic/{folder}"):
+        return False
+    try:
+        if Path(path).resolve() != Path(path):
+            return False
+        with os.scandir(path) as entries:
+            return next(entries, None) is None
+    except (OSError, RuntimeError, ValueError):
+        # An unplugged drive isn't evidence that the game was removed.
+        return False
+
+
+def _cache_path(directory: Path) -> Path:
+    # Canonicalize the trusted home, without following links inside Heroic's data.
+    for suffix in (Path(FLATPAK_CACHE), Path(NATIVE_CACHE)):
+        if directory.match(str(suffix)):
+            home = directory.parents[len(suffix.parts) - 1]
+            return home.resolve() / suffix
+    return directory.resolve()
+
+
+def _fingerprint(entry: dict) -> str:
+    return hashlib.sha256(json.dumps(entry, sort_keys=True).encode()).hexdigest()
+
+
+def failed_registration(cache: Path, key: str) -> str | None:
+    """Remember only the failed game's row. Other games can rewrite the same file."""
+    runner, _, app_id = key.partition(":")
+    try:
+        data, _ = _read_regular_json(cache.parent / INSTALLED_MANIFESTS[runner])
+        if runner == "legendary" and isinstance(data, dict):
+            row = data.get(app_id)
+        elif runner == "nile" and isinstance(data, list):
+            row = next((r for r in data if isinstance(r, dict) and
+                        (r.get("id") or r.get("app_name") or r.get("appName")) == app_id), None)
+        else:
+            return UNREADABLE_REGISTRATION
+        return _fingerprint(row) if isinstance(row, dict) else None
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, RuntimeError):
+        return UNREADABLE_REGISTRATION
+
+
+def _read_installed_manifests(
+    cache_root: Path, *, include_empty: bool = False, blocked: dict | None = None
+) -> Dict[str, Dict[str, Tuple[Optional[str], Optional[int]]]]:
     """Read Heroic's live per-runner installed.json manifests if present beside store_cache."""
     config_root = cache_root.parent
     result: Dict[str, Dict[str, Tuple[Optional[str], Optional[int]]]] = {}
+
+    def incomplete(key: str, entry: dict) -> bool:
+        if not blocked or key not in blocked:
+            return False
+        failure = blocked[key]
+        if failure == UNREADABLE_REGISTRATION:
+            # Keep stale store_cache data suppressed, but allow a readable
+            # live registration with a path after Heroic repairs its manifest.
+            path = entry.get("path" if key.startswith("nile:") else "install_path")
+            return not isinstance(path, str) or not path.strip()
+        return failure == INSTALL_IN_PROGRESS or failure == _fingerprint(entry)
+
     for runner, rel_path in INSTALLED_MANIFESTS.items():
         fp = config_root / rel_path
         try:
@@ -221,36 +288,78 @@ def _read_installed_manifests(cache_root: Path) -> Dict[str, Dict[str, Tuple[Opt
         if runner == "legendary" and isinstance(data, dict):
             for app_name, entry in data.items():
                 if isinstance(app_name, str) and APP_KEY_RE.fullmatch(app_name) and isinstance(entry, dict):
-                    if entry.get("is_dlc"):
+                    if entry.get("is_dlc") or incomplete(f"legendary:{app_name}", entry):
+                        continue
+                    if not include_empty and _empty_target(entry.get("install_path"), f"Epic-{app_name}"):
                         continue
                     raw_sz = entry.get("install_size")
                     installed_map[app_name] = (_format_size(raw_sz), _parse_size_bytes(raw_sz))
         elif runner == "gog" and isinstance(data, dict):
             entries = data.get("installed")
-            if isinstance(entries, list):
-                for entry in entries:
-                    if not isinstance(entry, dict) or entry.get("is_dlc"):
-                        continue
-                    app_name = entry.get("appName") or entry.get("app_name")
-                    if isinstance(app_name, str) and APP_KEY_RE.fullmatch(app_name):
-                        raw_sz = entry.get("install_size")
-                        installed_map[app_name] = (_format_size(raw_sz), _parse_size_bytes(raw_sz))
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict) or entry.get("is_dlc"):
+                    continue
+                app_name = entry.get("appName") or entry.get("app_name")
+                if isinstance(app_name, str) and APP_KEY_RE.fullmatch(app_name):
+                    raw_sz = entry.get("install_size")
+                    installed_map[app_name] = (_format_size(raw_sz), _parse_size_bytes(raw_sz))
         elif runner == "nile" and isinstance(data, list):
             for entry in data:
                 if not isinstance(entry, dict):
                     continue
                 app_name = entry.get("id") or entry.get("app_name") or entry.get("appName")
                 if isinstance(app_name, str) and APP_KEY_RE.fullmatch(app_name):
+                    if incomplete(f"nile:{app_name}", entry):
+                        continue
+                    if not include_empty and _empty_target(entry.get("path"), f"Amazon-{app_name}"):
+                        continue
                     raw_sz = entry.get("size") or entry.get("install_size")
                     installed_map[app_name] = (_format_size(raw_sz), _parse_size_bytes(raw_sz))
+        else:
+            continue
         result[runner] = installed_map
     return result
 
 
-def snapshot(directory: Path) -> Dict[str, Any]:
+def installation_state(cache_root: Path, *, include_empty: bool = False, blocked: dict | None = None) -> Dict[str, Any]:
+    """Read only installed identities, sizes and pending installs. Never expose queue parameters."""
+    cache_root = _cache_path(cache_root)
+    manifests = _read_installed_manifests(cache_root, include_empty=include_empty, blocked=blocked)
+    installed = {
+        f"{runner}:{app_id}": {"installSize": size, "installSizeBytes": size_bytes}
+        for runner, entries in manifests.items()
+        for app_id, (size, size_bytes) in entries.items()
+    }
+    return {"runners": list(manifests), "installed": installed, "queued": _queued_installs(cache_root)}
+
+
+def _queued_installs(cache_root: Path) -> List[str]:
+    queued = []
+    try:
+        data, _ = _read_regular_json(cache_root.parent / "store/download-manager.json")
+        queue = data.get("queue") if isinstance(data, dict) else None
+        for item in queue if isinstance(queue, list) else []:
+            if not isinstance(item, dict) or item.get("type") != "install":
+                continue
+            params = item.get("params")
+            if not isinstance(params, dict):
+                continue
+            runner, app_id = params.get("runner"), params.get("appName")
+            if (isinstance(runner, str) and runner in SOURCES and isinstance(app_id, str)
+                    and APP_KEY_RE.fullmatch(app_id) and app_id != "gog-redist"):
+                queued.append(f"{runner}:{app_id}")
+    except (OSError, ValueError, TypeError, RecursionError):
+        pass
+    return queued
+
+
+def snapshot(directory: Path, *, blocked: dict | None = None) -> Dict[str, Any]:
     """Read Heroic store_cache snapshots and live installed manifests from a directory."""
-    root = Path(directory).resolve()
-    live_installed = _read_installed_manifests(root)
+    root = _cache_path(Path(directory))
+    live_installed = _read_installed_manifests(root, blocked=blocked)
+    queued = set(_queued_installs(root))
     games: Dict[Tuple[str, str], Dict[str, Any]] = {}
     warnings: List[str] = []
 
@@ -290,9 +399,11 @@ def snapshot(directory: Path) -> Dict[str, Any]:
                 install_size = live_sz or _format_size(cache_raw_sz)
                 install_size_bytes = live_bytes or _parse_size_bytes(cache_raw_sz)
             else:
-                is_installed = row.get("is_installed") is True
+                is_installed = row.get("is_installed") is True and f"{runner}:{key}" not in (blocked or {})
                 install_size = _format_size(cache_raw_sz)
                 install_size_bytes = _parse_size_bytes(cache_raw_sz)
+            if f"{runner}:{key}" in queued:
+                is_installed = False
             release_raw = extra.get("releaseDate") or row.get("release_date")
             release_date = _clean_text(release_raw, max_len=40) if isinstance(release_raw, str) else None
             release_year = _extract_year(release_raw)
@@ -304,6 +415,8 @@ def snapshot(directory: Path) -> Dict[str, Any]:
                 "id": key,
                 "title": title.strip(),
                 "installed": is_installed,
+                "externalInstaller": bool(row.get("thirdPartyManagedApp") or row.get("isEAManaged")
+                                          or row.get("isUbisoftManaged")),
                 "modified": modified,
                 "developer": _clean_text(row.get("developer"), max_len=160) or None,
                 "installSize": install_size,

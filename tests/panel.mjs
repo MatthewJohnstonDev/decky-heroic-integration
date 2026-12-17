@@ -20,6 +20,7 @@ games.push(
     key: "gog:123",
     title: "Café Racer",
     store: "GOG",
+    developer: "Élan Studios",
     runner: "gog",
     id: "123",
     installed: false,
@@ -37,6 +38,24 @@ games.push(
 );
 
 const runs = [];
+const notices = [];
+const writes = [];
+const installState = {runners: ["gog"], installed: {}, queued: []};
+const plan = {
+  token: "plan-1", folder: "Test", download: 104857600, disk: 209715200, language: "en-US",
+  drives: [
+    {id: "internal", name: "Internal storage", path: "/home/deck/Games/Heroic", free: 1073741824},
+    {id: "card", name: "SD", path: "/run/media/deck/SD/Games/Heroic", free: 1073741824},
+    {id: "full", name: "Full", path: "/run/media/deck/Full", free: 1024},
+  ],
+};
+let download, planError;
+const starts = [];
+const installManager = {
+  InstallApp() { throw Error("Should not reach Steam install wizard"); },
+  ResetInstallState() {},
+  CancelRequestedInstall() {},
+};
 const pages = [];
 const routes = new Map();
 const routePatches = new Map();
@@ -82,6 +101,8 @@ const metadataByAppId = {
   },
 };
 
+let libraryGate, matchGate;
+let libraryCalls = 0;
 let settings = {
   autoMatchOnView: true,
   autoApplyArtwork: true,
@@ -95,6 +116,8 @@ globalThis.window = {
   __DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit: {
     connect: (version) => ({
       _version: version,
+      useQuickAccessVisible: () => true,
+      toaster: { toast({body}) { notices.push(body); } },
       routerHook: {
         addRoute(path, component) {
           routes.set(path, component);
@@ -113,6 +136,8 @@ globalThis.window = {
       callable: (key) => async (...args) => {
         switch (key) {
           case "library":
+            libraryCalls++;
+            if (libraryGate) await libraryGate;
             return {
               games: structuredClone(games),
               warnings: [],
@@ -133,7 +158,8 @@ globalThis.window = {
             settings = { ...settings, ...args[0] };
             return structuredClone(settings);
           case "record_shortcut_mapping": {
-            const [heroicKey, shortcutId] = args;
+            const [heroicKey, shortcutId, managed] = args;
+            const previous = mappings[heroicKey];
             mappings[heroicKey] = {
               ...(mappings[heroicKey] || {
                 heroicKey,
@@ -145,10 +171,15 @@ globalThis.window = {
                 updatedAt: 1,
               }),
               shortcutId,
+              managedByPlugin: managed ?? (previous?.shortcutId === shortcutId && previous?.managedByPlugin === true),
             };
             return structuredClone(mappings[heroicKey]);
           }
           case "sync_shortcut_mappings":
+            for (const [key, id] of Object.entries(args[0])) {
+              if (mappings[key]?.shortcutId !== id)
+                mappings[key] = { ...mappings[key], heroicKey: key, shortcutId: id, managedByPlugin: false };
+            }
             return Object.keys(args[0] || {}).length;
           case "get_game_metadata": {
             const [heroicKey] = args;
@@ -187,7 +218,9 @@ globalThis.window = {
           case "get_artwork_data":
             return { grid: null, hero: null, logo: null };
           case "match_game": {
+            if (matchGate) await matchGate;
             const [heroicKey] = args;
+            if (freshMatches.has(heroicKey)) mappings[heroicKey] = structuredClone(freshMatches.get(heroicKey));
             const m = mappings[heroicKey] || null;
             const meta = m?.steamAppId ? metadataByAppId[m.steamAppId] || null : null;
             return { mapping: m, candidates: m?.candidates || [], metadata: meta, offline: false, error: null };
@@ -205,6 +238,23 @@ globalThis.window = {
             }
             return { matched: Object.keys(outMappings).length, ambiguous: 0, failed: 0, mappings: outMappings, metadataSummaries: outSummaries };
           }
+          case "installation_state": return structuredClone(installState);
+          case "prepare_install": return planError ? {error: planError} : structuredClone(plan);
+          case "start_install":
+            starts.push(args);
+            download = { id: args[1], title: "Café Racer", key: args[0], percent: 0, speed: 0,
+              status: "running", download: plan.download, path: "/test", message: "" };
+            return {job: structuredClone(download)};
+          case "download_status": return structuredClone(download);
+          case "dismiss_download":
+            if (args[0] !== download?.id || ["running", "cancelling"].includes(download.status)) return false;
+            download = null;
+            return true;
+          case "cancel_install":
+            assert.equal(args[0], download.id);
+            download.status = "cancelled";
+            download.message = "Download cancelled.";
+            return structuredClone(download);
           case "clear_metadata_cache":
             return { ok: true };
           case "log_diagnostic":
@@ -233,7 +283,14 @@ globalThis.window = {
         return 1234;
       },
       SetShortcutName() {},
-      SetShortcutLaunchOptions() {},
+      SetShortcutLaunchOptions(id, options) {
+        writes.push([id, options]);
+        const details = appDetails.get(id);
+        if (details) {
+          const field = "strLaunchOptions" in details ? "strLaunchOptions" : "strShortcutLaunchOptions";
+          details[field] = options;
+        }
+      },
       SetCustomArtworkForApp() {},
       RunGame(...args) {
         runs.push(args);
@@ -263,7 +320,7 @@ globalThis.DFL = {
       return tree;
     };
   },
-  findModuleExport: (predicate) => [urls, InfoPanel].find(predicate),
+  findModuleExport: (predicate) => [urls, InfoPanel, installManager].find(predicate),
   ButtonItem: "button",
   DialogButton: "button",
   DialogHeader: "header",
@@ -327,6 +384,8 @@ test("release ZIP includes py_modules and compiled dist/index.js", () => {
     "decky-heroic-integration/main.py",
     "decky-heroic-integration/dist/index.js",
     "decky-heroic-integration/py_modules/heroic.py",
+    "decky-heroic-integration/py_modules/downloads.py",
+    "decky-heroic-integration/py_modules/installers.py",
     "decky-heroic-integration/py_modules/matcher.py",
     "decky-heroic-integration/py_modules/metadata.py",
     "decky-heroic-integration/py_modules/storage.py",
@@ -353,6 +412,7 @@ async function mountElement(t, element) {
   const buttons = () => ui.root.findAllByType("button");
   return {
     root: ui.root,
+    unmount: () => act(() => ui.unmount()),
     labels: () => buttons().map(text),
     click: (label) =>
       act(async () => {
@@ -372,6 +432,66 @@ async function mountElement(t, element) {
     content: () => text(ui.root),
   };
 }
+
+const initialMappings = structuredClone(mappings);
+const initialSettings = structuredClone(settings);
+const freshMatches = new Map();
+test.beforeEach(() => {
+  freshMatches.clear();
+  starts.length = modals.length = notices.length = 0;
+  planError = download = null;
+  installState.runners = ["gog"];
+  installState.queued = [];
+  installState.installed = {};
+  settings = structuredClone(initialSettings);
+  for (const key of Object.keys(mappings)) delete mappings[key];
+  Object.assign(mappings, structuredClone(initialMappings));
+  allApps.splice(1);
+  appDetails.clear();
+  runs.length = writes.length = libraryCalls = 0;
+  libraryGate = matchGate = undefined;
+});
+
+function addAmazonShortcut(id = 1234) {
+  const app = { appid: id, app_type: 0x40000000 };
+  allApps.push(app);
+  appDetails.set(id, {
+    unAppID: id,
+    strShortcutExe: "/usr/bin/flatpak",
+    strLaunchOptions: 'run com.heroicgameslauncher.hgl --no-gui "heroic://launch?appName=123&runner=nile"',
+  });
+  return app;
+}
+
+test("controller return after sign-in resumes only the current Heroic shortcut without relaunching", async (t) => {
+  const id = 3529948781;
+  const app = addAmazonShortcut(id);
+  app.local_per_client_data = {display_status: 4, installed: true};
+  const events = [];
+  window.SteamUIStore = {
+    MainRunningAppID: id,
+    NavigateToRunningApp(replace) { events.push(["resume", this.MainRunningAppID, replace]); },
+  };
+  t.mock.method(DFL.Navigation, "CloseSideMenus", () => events.push("close"));
+  const def = plugin();
+  t.after(() => {
+    def.onDismount();
+    delete window.SteamUIStore;
+  });
+  const panel = await mountElement(t, def.content);
+  assert.equal(panel.labels()[0], "Return to Café Racer");
+  const navigationCount = pages.length;
+  await panel.click("Return to Café Racer");
+  assert.deepEqual(events, [["resume", id, true], "close"]);
+  assert.deepEqual(runs, []);
+  assert.equal(pages.length, navigationCount);
+  assert.equal(app.local_per_client_data.display_status, 4);
+  // A native game became active while Quick Access was open.
+  window.SteamUIStore.MainRunningAppID = 1145360;
+  await panel.click("Return to Café Racer");
+  assert.equal(events.length, 2);
+  assert.ok(!panel.labels().some(label => label.startsWith("Return to ")));
+});
 
 test("large library, numeric sorting, pagination and return to results", async (t) => {
   const def = plugin();
@@ -431,6 +551,7 @@ test("selected Amazon copy opens and launches via shortcut, populates interop br
   assert.match(ui.content(), /Installation changed/);
   assert.equal(runs.length, 1);
   assert.equal(allApps.length, 2);
+  assert.equal(mappings["nile:123"].managedByPlugin, true);
   games.at(-1).installed = true;
 });
 
@@ -447,6 +568,10 @@ test("full-screen Heroic Library route renders tabs, details provenance, and man
   await ui.click("Not Installed");
   assert.match(ui.content(), /Showing 1 of 1 games/);
   await ui.click("All (1002)");
+  await ui.search("racer elan gog");
+  assert.match(ui.content(), /Showing 1 of 1 games/);
+  await ui.search("racer elan amazon");
+  assert.equal(ui.root.findAllByProps({className: "dhi-card"}).length, 0);
   await ui.search("cafe");
   await ui.click("Amazon");
   assert.match(ui.content(), /Showing 1 of 1 games/);
@@ -473,6 +598,7 @@ test("full-screen Heroic Library route renders tabs, details provenance, and man
 });
 
 test("Native Game Info and existing companion widgets receive matched data without an extra row", async (t) => {
+  addAmazonShortcut();
   const original = InfoPanel.prototype.render;
   const originalURL = urls.BuildStoreAppURL;
   Object.assign(mappings["nile:123"], { shortcutId: 1234, steamAppId: 1145360 });
@@ -535,4 +661,990 @@ test("Native Game Info and existing companion widgets receive matched data witho
     assert.doesNotMatch(other.content(), /via Heroic/);
     assert.equal(other.root.findByType("article").props.details, details);
   }
+});
+
+test("native Install opens the verified shortcut only on explicit fallback and tracks Heroic completion", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const id = 4141800709;
+  const key = "gog:123";
+  const gameId = ((BigInt(id) << 32n) | 0x02000000n).toString();
+  const app = { appid: id, app_type: 0x40000000, local_per_client_data: {},
+    m_gameid: gameId,
+    BIsModOrShortcut() { return this.app_type === 0x40000000; },
+    GetGameID() { return this.BIsModOrShortcut() ? this.m_gameid : String(this.appid); },
+  };
+  allApps.push(app);
+  const opts = 'run com.heroicgameslauncher.hgl "heroic://launch?appName=123&runner=gog"';
+  appDetails.set(id, {strShortcutExe: "/usr/bin/flatpak", strShortcutLaunchOptions: opts});
+  mappings[key] = { heroicKey: key, shortcutId: id, managedByPlugin: true, steamAppId: 1145360 };
+  const orig = installManager.InstallApp;
+  const def = plugin();
+  t.after(() => {
+    def.onDismount();
+    assert.equal(installManager.InstallApp, orig);
+    allApps.pop();
+    appDetails.delete(id);
+    delete mappings[key];
+  });
+  await mountElement(t, def.content);
+  const before = runs.length;
+  writes.length = 0;
+  assert.equal(app.local_per_client_data.display_status, 9);
+  await act(async () => {
+    installManager.InstallApp(id, "local");
+    installManager.InstallApp(id, "local");
+  });
+  assert.equal(modals.length, 1);
+  assert.equal(runs.length, before);
+  planError = "This title needs another launcher.";
+  const dialog = await mountElement(t, modals[0]);
+  assert.match(dialog.content(), /another launcher/);
+  await dialog.click("Open Heroic instead");
+  assert.deepEqual(runs.slice(before), [[gameId, "", -1, 200]]);
+  installState.queued = [key];
+  installState.installed[key] = { installSizeBytes: 4096, installSize: "4 KB" };
+  await act(async () => installManager.InstallApp(id, "local"));
+  assert.equal(runs.length, before + 1);
+  assert.equal(app.installed, false);
+  installState.queued = [];
+  await act(async () => t.mock.timers.tick(4000));
+  assert.equal(app.installed, true);
+  assert.equal(app.local_per_client_data.display_status, 11);
+  assert.equal(app.size_on_disk, 4096);
+  assert.deepEqual(writes, [[id, opts.replace(' "heroic:', ' --no-gui "heroic:')]]);
+  assert.match(notices.at(-1), /Ready to play/);
+  await act(async () => installManager.InstallApp(id, "local"));
+  assert.equal(runs.length, before + 1);
+  delete installState.installed[key];
+  appDetails.get(id).strShortcutLaunchOptions = opts.replace("runner=gog", "runner=nile");
+  await act(async () => installManager.InstallApp(id, "local"));
+  assert.equal(runs.length, before + 1);
+  assert.equal(writes.length, 1);
+});
+
+function addInstallShortcut(runner) {
+  const id = runner === "gog" ? 3141800709 : 3141800710;
+  const key = `${runner}:123`;
+  const app = {
+    appid: id, app_type: 0x40000000, local_per_client_data: {},
+    m_gameid: ((BigInt(id) << 32n) | 0x02000000n).toString(),
+    GetGameID() { return this.app_type === 0x40000000 ? this.m_gameid : String(this.appid); },
+  };
+  allApps.push(app);
+  appDetails.set(id, {
+    strShortcutExe: "/usr/bin/flatpak",
+    strLaunchOptions: `run com.heroicgameslauncher.hgl "heroic://launch?appName=123&runner=${runner}"`,
+  });
+  mappings[key] = {...mappings[key], heroicKey: key, shortcutId: id, managedByPlugin: true};
+  return app;
+}
+
+for (const [runner, store, otherRunner] of [["gog", "GOG", "nile"], ["nile", "Amazon", "gog"]]) {
+  test(`${store} Install → reload → Play targets only that store's copy`, async (t) => {
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    const key = `${runner}:123`;
+    const amazon = games.find(g => g.key === "nile:123");
+    const gog = games.find(g => g.key === "gog:123");
+    amazon.installed = false;
+    installState.runners = ["gog", "nile"];
+    const app = addInstallShortcut(runner);
+    const other = addInstallShortcut(otherRunner);
+    const untouched = structuredClone(appDetails.get(other.appid));
+    let def = plugin();
+    t.after(() => {
+      def.onDismount();
+      amazon.installed = true;
+      gog.installed = false;
+    });
+    await mountElement(t, def.content);
+    await act(async () => installManager.InstallApp(app.appid));
+    const dialog = await mountElement(t, modals[0]);
+    assert.ok(dialog.content().includes(`${store} · Windows base game`));
+    await dialog.click("Install");
+    assert.deepEqual(starts, [[key, "plan-1", "internal"]]);
+    assert.deepEqual(runs, []);
+    assert.equal(app.local_per_client_data.display_status, 9);
+
+    installState.installed[key] = {installSizeBytes: plan.disk};
+    games.find(g => g.key === key).installed = true;
+    Object.assign(download, {status: "done", message: "Ready to play."});
+    await act(async () => t.mock.timers.tick(1000));
+    assert.equal(app.local_per_client_data.display_status, 11);
+    assert.equal(other.local_per_client_data.display_status, 9);
+    assert.deepEqual(writes, [[app.appid,
+      `run com.heroicgameslauncher.hgl --no-gui "heroic://launch?appName=123&runner=${runner}"`]]);
+    assert.deepEqual(appDetails.get(other.appid), untouched);
+
+    def.onDismount();
+    def = plugin();
+    const panel = await mountElement(t, def.content);
+    await panel.search("cafe");
+    await panel.choose("Store", store);
+    await panel.click("Café Racer");
+    await panel.click("Find Steam shortcut");
+    await panel.click("Play through Heroic");
+    assert.deepEqual(runs, [[app.m_gameid, "", -1, 200]]);
+    assert.equal(allApps.length, 3);
+    assert.equal(writes.length, 1);
+  });
+}
+
+test("reloading after a missed completion reconciles launch options and dismissal survives reload", async (t) => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  const app = addInstallShortcut("gog");
+  const gog = games.find(g => g.key === "gog:123");
+  let def = plugin();
+  t.after(() => { def.onDismount(); gog.installed = false; });
+  await mountElement(t, def.content);
+  await act(async () => installManager.InstallApp(app.appid));
+  const dialog = await mountElement(t, modals[0]);
+  await dialog.click("Install");
+  def.onDismount();
+  installState.installed[gog.key] = {installSizeBytes: plan.disk};
+  gog.installed = true;
+  Object.assign(download, {status: "done", message: "Ready to play."});
+  def = plugin();
+  const panel = await mountElement(t, def.content);
+  assert.equal(app.installed, true);
+  assert.match(appDetails.get(app.appid).strLaunchOptions, /--no-gui/);
+  assert.equal(writes.length, 1);
+  assert.equal(notices.length, 0, "do not toast an old job");
+  await panel.click("Dismiss");
+  await act(async () => t.mock.timers.tick(1));
+  assert.equal(download, null);
+  assert.doesNotMatch(panel.content(), /Ready to play/);
+  def.onDismount();
+  def = plugin();
+  const reloaded = await mountElement(t, def.content);
+  assert.doesNotMatch(reloaded.content(), /Ready to play/);
+  assert.equal(writes.length, 1);
+});
+
+test("a finished install stops rescanning when a shortcut never returns its details", async (t) => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  const apps = window.SteamClient.Apps;
+  const inspect = apps.RegisterForAppDetails;
+  const gog = games.find(g => g.key === "gog:123");
+  const app = addInstallShortcut("gog");
+  const silent = 4321;
+  allApps.push({ appid: silent, app_type: 0x40000000 });
+  apps.RegisterForAppDetails = (id, cb) =>
+    id === silent ? { unregister() {} } : inspect(id, cb);
+  gog.installed = true;
+  installState.installed[gog.key] = {installSizeBytes: plan.disk};
+  download = { id: "done-1", title: gog.title, key: gog.key, percent: 100, speed: 0,
+    status: "done", download: plan.download, path: "/test", message: "Ready to play." };
+  const def = plugin();
+  t.after(() => {
+    def.onDismount();
+    apps.RegisterForAppDetails = inspect;
+    gog.installed = false;
+  });
+  const advance = async (seconds) => {
+    for (let i = 0; i < seconds * 2; i++) {
+      t.mock.timers.tick(500);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+  await advance(60);
+  const settled = libraryCalls;
+  assert.ok(settled > 1, "an incomplete scan is retried");
+  assert.match(appDetails.get(app.appid).strLaunchOptions, /--no-gui/);
+  await advance(120);
+  assert.equal(libraryCalls, settled, "retries must stop while the finished job is still shown");
+  assert.equal(writes.length, 1);
+});
+
+test("installer releases a missing or rejected close promise and ignores stale close events", async (t) => {
+  const app = addInstallShortcut("gog");
+  const def = plugin();
+  t.after(() => def.onDismount());
+  await mountElement(t, def.content);
+  const open = () => act(async () => installManager.InstallApp(app.appid));
+  await open();
+  const first = await mountElement(t, modals[0]);
+  await first.click("Cancel");
+  let reject, oldClose;
+  t.mock.method(DFL, "showModal", (element, _, options) => {
+    modals.push(element);
+    oldClose = options.fnOnClose;
+    return {Close() {}, ClosedPromise: new Promise((_, fail) => { reject = fail; })};
+  });
+  await open();
+  assert.equal(modals.length, 2);
+  const releasePrevious = oldClose;
+  await act(async () => reject(Error("Steam closed")));
+  await open();
+  assert.equal(modals.length, 3);
+  releasePrevious();
+  await open();
+  assert.equal(modals.length, 3);
+});
+
+test("controller back cannot dismiss the installer during verification", async (t) => {
+  const app = addInstallShortcut("gog");
+  const def = plugin();
+  t.after(() => def.onDismount());
+  await mountElement(t, def.content);
+  await act(async () => installManager.InstallApp(app.appid));
+  let closes = 0;
+  const dialog = await mountElement(t, React.cloneElement(modals[0], {closeModal: () => closes++}));
+  let verify;
+  t.mock.method(window.SteamClient.Apps, "RegisterForAppDetails", (id, cb) => {
+    verify = () => cb(appDetails.get(id));
+    return {unregister() {}};
+  });
+  let pending;
+  await act(async () => {
+    pending = dialog.root.findAllByType("button").find(b => text(b) === "Install").props.onClick();
+  });
+  const modal = dialog.root.find(n => typeof n.props.onCancel === "function");
+  assert.equal(modal.props.bCancelDisabled, true);
+  modal.props.onCancel();
+  assert.equal(closes, 0);
+  await act(async () => { verify(); await pending; });
+  assert.equal(closes, 1);
+  assert.equal(starts.length, 1);
+});
+
+test("route patches restore live routes once and captured wrappers go inert on unload", async (t) => {
+  const def = plugin();
+  t.after(() => def.onDismount());
+  const routes = [];
+  for (const path of ["/library/app/:appid", "/library/downloads"]) {
+    const patch = routePatches.get(path);
+    for (let i = 0; i < 5; i++) {
+      const page = React.createElement("div", null, path);
+      const original = () => page;
+      const route = {renderFunc: original};
+      patch(route);
+      const wrapped = route.renderFunc;
+      assert.notEqual(wrapped, original);
+      patch(route);
+      assert.equal(route.renderFunc, wrapped);
+      routes.push({route, original, wrapped, page});
+    }
+  }
+  def.onDismount();
+  for (const {route, original, wrapped, page} of routes) {
+    assert.equal(route.renderFunc, original);
+    assert.equal(wrapped(), page);
+  }
+});
+
+test("Steam Install selects storage, downloads in background, then enables Play without opening Heroic", async (t) => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  const app = addInstallShortcut("gog");
+  const def = plugin();
+  t.after(() => def.onDismount());
+  const panel = await mountElement(t, def.content);
+  await act(async () => installManager.InstallApp(app.appid));
+  const dialog = await mountElement(t, modals[0]);
+  assert.match(dialog.content(), /100.0 MiB.*200.0 MiB/);
+  await dialog.choose("Install to", "full");
+  assert.match(dialog.content(), /Not enough space/);
+  assert.equal(dialog.root.findAllByType("button").find(b => text(b) === "Install").props.disabled, true);
+  await dialog.choose("Install to", "card");
+  assert.match(dialog.content(), /SD\/Games\/Heroic\/Test/);
+  assert.deepEqual(starts, []);
+  await dialog.click("Install");
+  assert.deepEqual(starts, [["gog:123", "plan-1", "card"]]);
+  const route = { renderFunc: () => React.createElement("div", null, "Steam download") };
+  const orig = route.renderFunc;
+  routePatches.get("/library/downloads")(route);
+  const page = await mountElement(t, route.renderFunc());
+  Object.assign(download, {percent: 32.1, speed: 3145728, eta: "00:01:20"});
+  await act(async () => t.mock.timers.tick(1000));
+  assert.match(page.content(), /32.1%.*3.0 MiB\/s.*00:01:20.*Steam download/);
+  assert.match(panel.content(), /Cancel download/);
+  assert.equal(app.installed, false);
+  installState.installed["gog:123"] = {installSizeBytes: plan.disk};
+  Object.assign(download, {status: "done", message: "Ready to play."});
+  await act(async () => t.mock.timers.tick(1000));
+  assert.equal(app.installed, true);
+  assert.equal(app.local_per_client_data.display_status, 11);
+  assert.match(writes.at(-1)[1], /--no-gui/);
+  assert.equal(page.content(), "Steam download");
+  assert.deepEqual(runs, []);
+  def.onDismount();
+  assert.equal(route.renderFunc, orig);
+});
+
+test("retry uses the additional space estimate only on the original drive", async (t) => {
+  const original = plan.drives;
+  plan.drives = original.map(d => ({...d, free: 300 * 1048576,
+    spaceNeeded: d.id === "card" ? 44 * 1048576 : plan.disk}));
+  plan.previous = `${original[1].path}/${plan.folder}`;
+  t.after(() => {
+    plan.drives = original;
+    delete plan.previous;
+  });
+  const app = addInstallShortcut("gog");
+  const def = plugin();
+  t.after(() => def.onDismount());
+  await mountElement(t, def.content);
+  await act(async () => installManager.InstallApp(app.appid));
+  const dialog = await mountElement(t, modals[0]);
+  assert.match(dialog.content(), /Estimated additional space: 44.0 MiB/);
+  await dialog.choose("Install to", "internal");
+  assert.match(dialog.content(), /Not enough space/);
+  await dialog.choose("Install to", "card");
+  await dialog.click("Retry download");
+  assert.deepEqual(starts, [["gog:123", "plan-1", "card"]]);
+});
+
+test("GOG recovery offers only the existing folder and switches to Play after registration", async (t) => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  const original = {...plan};
+  Object.assign(plan, {registerOnly: true, download: 0, drives: [{...plan.drives[1], free: 1024}]});
+  const app = addInstallShortcut("gog");
+  const def = plugin();
+  t.after(() => {
+    def.onDismount();
+    Object.assign(plan, original);
+    delete plan.registerOnly;
+  });
+  await mountElement(t, def.content);
+  await act(async () => installManager.InstallApp(app.appid));
+  const dialog = await mountElement(t, modals[0]);
+  assert.match(dialog.content(), /without downloading it again/);
+  assert.match(dialog.content(), /SD\/Games\/Heroic\/Test/);
+  assert.equal(dialog.root.findAllByProps({label: "Install to"}).length, 0);
+  assert.deepEqual(starts, []);
+  await dialog.click("Finish installation");
+  assert.deepEqual(starts, [["gog:123", "plan-1", "card"]]);
+  installState.installed["gog:123"] = {installSizeBytes: plan.disk};
+  download.status = "done";
+  await act(async () => t.mock.timers.tick(1));
+  assert.equal(app.local_per_client_data.display_status, 11);
+  assert.match(writes.at(-1)[1], /--no-gui/);
+  assert.deepEqual(runs, []);
+});
+
+test("install confirmation rejects a shortcut repurposed while the dialog is open", async (t) => {
+  const app = addInstallShortcut("gog");
+  const def = plugin();
+  t.after(() => def.onDismount());
+  await mountElement(t, def.content);
+  await act(async () => installManager.InstallApp(app.appid));
+  const dialog = await mountElement(t, modals[0]);
+  appDetails.get(app.appid).strLaunchOptions = "unrelated";
+  await dialog.click("Install");
+  assert.match(dialog.content(), /shortcut changed/i);
+  assert.deepEqual(starts, []);
+  assert.deepEqual(runs, []);
+});
+
+test("Quick Access can start and cancel without a shortcut or native install hooks", async (t) => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  t.mock.method(DFL, "findModuleExport", () => undefined);
+  settings.injectIntoNativeLibrary = false;
+  const def = plugin();
+  t.after(() => def.onDismount());
+  const panel = await mountElement(t, def.content);
+  await panel.search("cafe");
+  await panel.choose("Store", "GOG");
+  await panel.click("Café Racer");
+  await panel.click("Install");
+  const dialog = await mountElement(t, modals[0]);
+  await dialog.click("Install");
+  await panel.click("Cancel download");
+  await act(async () => t.mock.timers.tick(1));
+  assert.match(panel.content(), /Download cancelled/);
+  assert.equal(allApps.length, 1);
+  assert.deepEqual(runs, []);
+});
+
+test("cleanup leaves a replacement shortcut alone", async (t) => {
+  const key = "gog:123";
+  const previous = 4141800709;
+  const replacement = 4141800710;
+  mappings[key] = {
+    heroicKey: key,
+    shortcutId: previous,
+    managedByPlugin: true,
+    steamAppId: 1145360,
+  };
+  const removed = [];
+  window.SteamClient.Apps.RemoveShortcut = (id) => removed.push(id);
+  allApps.push({
+    appid: replacement,
+    app_type: 0x40000000,
+    local_per_client_data: {},
+  });
+  appDetails.set(replacement, {
+    strShortcutExe: "/usr/bin/flatpak",
+    strShortcutLaunchOptions:
+      'run com.heroicgameslauncher.hgl "heroic://launch?appName=123&runner=gog"',
+  });
+  const def = plugin();
+  t.after(() => {
+    def.onDismount();
+    allApps.pop();
+    appDetails.delete(replacement);
+    delete mappings[key];
+    delete window.SteamClient.Apps.RemoveShortcut;
+  });
+  const ui = await mountElement(t, def.content);
+  if (
+    ui.labels().some((label) => label.startsWith("Remove Uninstalled Synced"))
+  ) {
+    await ui.click("Remove Uninstalled Synced");
+  }
+  assert.equal(mappings[key].managedByPlugin, false);
+  assert.deepEqual(removed, []);
+});
+
+test("bulk sync respects edits to launch options", async (t) => {
+  const key = "nile:123";
+  const id = 4141800751;
+  const oldGames = games.slice();
+  const oldMapping = mappings[key];
+  games.splice(
+    0,
+    games.length,
+    oldGames.find((g) => g.key === key),
+  );
+  mappings[key] = {
+    heroicKey: key,
+    shortcutId: id,
+    managedByPlugin: true,
+    steamAppId: 1145360,
+    matchSource: "auto",
+  };
+  allApps.push({ appid: id, app_type: 0x40000000, local_per_client_data: {} });
+  appDetails.set(id, {
+    strShortcutExe: "/usr/bin/flatpak",
+    strShortcutLaunchOptions:
+      'run com.heroicgameslauncher.hgl --custom-flag "heroic://launch?appName=123&runner=nile"',
+  });
+  const def = plugin();
+  t.after(() => {
+    def.onDismount();
+    allApps.pop();
+    appDetails.delete(id);
+    mappings[key] = oldMapping;
+    games.splice(0, games.length, ...oldGames);
+  });
+  const ui = await mountElement(t, def.content);
+  writes.length = 0;
+  await ui.click("Sync Installed to Steam");
+  assert.match(ui.content(), /0 added, 1 linked/);
+  assert.deepEqual(writes, []);
+});
+
+test("Decky 4 discovers unexported Vite singletons by scope and restores them on unload", async (t) => {
+  const originalInstall = installManager.InstallApp;
+  const originalURL = urls.BuildStoreAppURL;
+  t.mock.method(DFL, "findModuleExport", () => undefined);
+  DFL.findVar = predicate => [urls, installManager].find(predicate);
+  t.after(() => { delete DFL.findVar; });
+  addAmazonShortcut();
+  const def = plugin();
+  try {
+    await mountElement(t, def.content);
+    assert.notEqual(installManager.InstallApp, originalInstall);
+    assert.deepEqual(urls.BuildStoreAppURL(1234, "page"), [1145360, "page"]);
+  } finally {
+    def.onDismount();
+  }
+  assert.equal(installManager.InstallApp, originalInstall);
+  assert.equal(urls.BuildStoreAppURL, originalURL);
+});
+
+test("late startup results cannot reapply patches after dismount", async (t) => {
+  const app = addAmazonShortcut();
+  const gate = Promise.withResolvers();
+  libraryGate = gate.promise;
+  const def = plugin();
+  await mountElement(t, def.content);
+  assert.equal(libraryCalls, 1, "boot and panel share one in-flight refresh");
+  def.onDismount();
+  await act(async () => { gate.resolve(); });
+  assert.equal(app.app_type, 0x40000000);
+  assert.equal(Object.hasOwn(app, "__dhiHeroicShortcut"), false);
+  assert.equal(window.__HEROIC_INTEGRATION__, undefined);
+  assert.equal(routes.size, 0);
+  assert.equal(routePatches.size, 0);
+});
+
+test("Quick Access can still launch when optional discovery fails", async (t) => {
+  t.mock.method(DFL, "findModuleExport", () => { throw Error("module unavailable"); });
+  addAmazonShortcut();
+  const def = plugin();
+  t.after(() => def.onDismount());
+  const ui = await mountElement(t, def.content);
+  assert.match(ui.content(), /install action is unavailable/);
+  await ui.search("cafe");
+  await ui.click("Café RacerAmazon");
+  await ui.click("Find Steam shortcut");
+  await ui.click("Play through Heroic");
+  assert.deepEqual(runs, [["1234", "", -1, 200]]);
+  assert.equal(mappings["nile:123"].managedByPlugin, false);
+});
+
+test("a failed boot and unavailable settings keep native injection off until recovery", async (t) => {
+  const app = addAmazonShortcut();
+  const gate = Promise.withResolvers();
+  libraryGate = gate.promise;
+  const def = plugin();
+  t.after(() => def.onDismount());
+  const panel = await mountElement(t, def.content);
+  await act(async () => { gate.reject(Error("backend starting")); });
+  libraryGate = undefined;
+  settings = null;
+  await panel.click("Refresh local cache");
+  assert.match(panel.content(), /Could not read plugin settings/);
+  assert.equal(app.app_type, 0x40000000);
+  settings = structuredClone(initialSettings);
+  await panel.click("Refresh local cache");
+  assert.equal(app.app_type, 1);
+});
+
+test("a user shortcut appearing between Find and Add stays user-owned", async (t) => {
+  const def = plugin();
+  t.after(() => def.onDismount());
+  const ui = await mountElement(t, def.content);
+  await ui.search("cafe");
+  await ui.click("Café RacerAmazon");
+  await ui.click("Find Steam shortcut");
+  addAmazonShortcut(4499);
+  await ui.click("Add non-Steam shortcut");
+  assert.equal(mappings["nile:123"].shortcutId, 4499);
+  assert.equal(mappings["nile:123"].managedByPlugin, false);
+  assert.deepEqual(writes, []);
+  assert.equal(allApps.length, 2);
+});
+
+test("full-screen shortcut creation is tracked and cleanup removes exactly that shortcut", async (t) => {
+  const removed = [];
+  window.SteamClient.Apps.RemoveShortcut = id => removed.push(id);
+  const def = plugin();
+  t.after(() => {
+    def.onDismount();
+    delete window.SteamClient.Apps.RemoveShortcut;
+  });
+  const panel = await mountElement(t, def.content);
+  const page = await mountElement(t, React.createElement(routes.get("/heroic-library")));
+  await page.search("cafe");
+  await page.click("Amazon");
+  await act(async () => page.root.findByProps({className: "dhi-card"}).props.onClick());
+  await page.click("Add Non-Steam Shortcut");
+  assert.equal(mappings["nile:123"].managedByPlugin, true);
+  assert.equal(mappings["nile:123"].shortcutId, 1234);
+  await panel.click("Remove All Plugin-Synced");
+  assert.deepEqual(removed, [1234]);
+  assert.equal(mappings["nile:123"].shortcutId, null);
+  assert.equal(window.__HEROIC_INTEGRATION__.getEntryForShortcut(1234), null);
+});
+
+test("both bulk modes always skip owned Steam releases including first-time matches", async (t) => {
+  const original = games.splice(0, games.length, ...games.slice(-2));
+  settings.skipSteamOwned = false; // Obsolete saved value must have no effect.
+  // The Steam name differs from the Heroic name; both copies match by AppID.
+  const steamGame = Object.freeze({
+    appid: 1145360, app_type: 1, display_name: "Localized title",
+    installed: false, BIsOwned() { return true; },
+  });
+  allApps.push(steamGame);
+  freshMatches.set("gog:123", {...mappings["nile:123"], heroicKey: "gog:123"});
+  const def = plugin();
+  t.after(() => {
+    def.onDismount();
+    games.splice(0, games.length, ...original);
+  });
+  const panel = await mountElement(t, def.content);
+  assert.equal(panel.root.findAllByProps({label: "Skip games owned on Steam"}).length, 0);
+  await panel.click("Sync Installed to Steam");
+  assert.match(panel.content(), /0 added, 0 linked, 1 already in Steam/);
+  await panel.click("Sync All Heroic Games");
+  assert.match(panel.content(), /0 added, 0 linked, 2 already in Steam/);
+  assert.equal(mappings["gog:123"].steamAppId, steamGame.appid);
+  assert.equal(mappings["gog:123"].shortcutId, null);
+  assert.equal(mappings["nile:123"].shortcutId, null);
+  assert.deepEqual(window.__HEROIC_INTEGRATION__.getAllShortcutMappings(), {});
+  assert.deepEqual(writes, []);
+  assert.equal(allApps.length, 2);
+
+  await panel.click("Café RacerAmazon");
+  await panel.click("Find Steam shortcut");
+  await panel.click("Add non-Steam shortcut");
+  await panel.click("Back to library");
+  await panel.click("Sync Installed to Steam");
+  assert.match(panel.content(), /0 added, 1 linked/);
+  assert.equal(mappings["nile:123"].managedByPlugin, true);
+  assert.equal(allApps.length, 3);
+});
+
+test("local ownership lookup works without auto-match and still allows an explicit shortcut", async (t) => {
+  const original = games.splice(0, games.length, games.at(-1));
+  settings.autoMatchOnView = false;
+  delete mappings["nile:123"];
+  allApps.push({
+    appid: 123, app_type: 1, display_name: "CAFÉ  RACER™",
+    visible_in_game_list: true, subscribed_to: true,
+  });
+  const def = plugin();
+  t.after(() => {
+    def.onDismount();
+    games.splice(0, games.length, ...original);
+  });
+  const panel = await mountElement(t, def.content);
+  await panel.click("Sync Installed to Steam");
+  assert.match(panel.content(), /1 already in Steam/);
+  assert.equal(mappings["nile:123"], undefined);
+  await panel.click("Café RacerAmazon");
+  await panel.click("Find Steam shortcut");
+  await panel.click("Add non-Steam shortcut");
+  assert.equal(mappings["nile:123"].shortcutId, 1234);
+  assert.equal(allApps.length, 3);
+});
+
+test("cancelling during catalogue matching leaves the unlinked game out of sync progress", async (t) => {
+  const def = plugin();
+  t.after(() => def.onDismount());
+  const reports = [];
+  let panel, finish;
+  const onRender = () => {
+    const count = panel?.content().match(/Processing (\d+)\//);
+    if (count) reports.push(Number(count[1]));
+  };
+  panel = await mountElement(t, React.createElement(React.Profiler, {id: "sync", onRender}, def.content));
+  matchGate = new Promise(resolve => { finish = resolve; });
+  await panel.click("Sync Installed to Steam");
+  assert.match(panel.content(), /Processing 0\//);
+  await panel.click("Cancel Sync");
+  await act(async () => finish());
+  assert.match(panel.content(), /Sync cancelled: 0 added, 0 linked/);
+  assert.ok(reports.length > 0);
+  assert.equal(Math.max(...reports), 0);
+  assert.equal(allApps.length, 1);
+});
+
+test("bulk creation publishes in batches while preserving every new ID", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const old = games.slice();
+  games.splice(0, games.length, ...old.slice(0, 100));
+  settings.autoApplyArtwork = settings.autoMatchOnView = false;
+  const apps = window.SteamClient.Apps;
+  t.mock.method(apps, "AddShortcut", (_name, exe, _dir, options) => {
+    const id = 3000000000 + allApps.length;
+    allApps.push({appid: id, app_type: 0x40000000});
+    appDetails.set(id, {strShortcutExe: exe, strLaunchOptions: options});
+    return id;
+  });
+  const def = plugin();
+  t.after(() => {
+    def.onDismount();
+    games.splice(0, games.length, ...old);
+  });
+  const panel = await mountElement(t, def.content);
+  const bridge = window.__HEROIC_INTEGRATION__;
+  let updates = 0;
+  bridge.subscribe(() => updates++);
+  await panel.click("Sync Installed to Steam");
+  assert.match(panel.content(), /100 added, 0 linked/);
+  assert.equal(Object.keys(bridge.getAllShortcutMappings()).length, 100);
+  assert.ok(updates <= 2, "one refresh plus one flush");
+  for (const game of games) assert.equal(mappings[game.key].managedByPlugin, true);
+  await panel.click("Sync Installed to Steam");
+  assert.match(panel.content(), /0 added, 100 linked/);
+  assert.equal(allApps.length, 101);
+});
+
+test("missing Steam APIs leave the library browsable and cannot create duplicates", async (t) => {
+  const apps = window.SteamClient.Apps;
+  const inspect = apps.RegisterForAppDetails;
+  delete apps.RegisterForAppDetails;
+  addAmazonShortcut();
+  const def = plugin();
+  t.after(() => {
+    def.onDismount();
+    apps.RegisterForAppDetails = inspect;
+  });
+  const panel = await mountElement(t, def.content);
+  await panel.click("Sync Installed to Steam");
+  assert.match(panel.content(), /scan incomplete/);
+  assert.equal(allApps.length, 2);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(window.__HEROIC_INTEGRATION__.getAllShortcutMappings(), {});
+  apps.RegisterForAppDetails = inspect;
+  await panel.click("Refresh local cache");
+  assert.equal(window.__HEROIC_INTEGRATION__.getSteamAppIdForShortcut(1234), 1145360);
+});
+
+test("failure to remove a Decky route does not prevent other hooks from unloading", async (t) => {
+  const manager = installManager.InstallApp;
+  const app = addAmazonShortcut();
+  t.mock.method(routePatches, "delete", () => { throw Error("router was replaced"); });
+  const def = plugin();
+  await mountElement(t, def.content);
+  assert.equal(app.app_type, 1);
+  def.onDismount();
+  assert.equal(app.app_type, 0x40000000);
+  assert.equal(installManager.InstallApp, manager);
+  assert.equal(window.__HEROIC_INTEGRATION__, undefined);
+  routePatches.clear();
+});
+
+function copyFixture(t, rows) {
+  const original = games.splice(0, games.length, ...rows);
+  const created = [];
+  const removed = [];
+  const apps = window.SteamClient.Apps;
+  t.mock.method(apps, "AddShortcut", (name, exe, _dir, options) => {
+    const id = 3100000000 + allApps.length;
+    created.push([name, options]);
+    allApps.push({appid: id, app_type: 0x40000000});
+    appDetails.set(id, {strShortcutExe: exe, strLaunchOptions: options});
+    return id;
+  });
+  apps.RemoveShortcut = id => {
+    removed.push(id);
+    allApps.splice(allApps.findIndex(app => app.appid === id), 1);
+    appDetails.delete(id);
+  };
+  t.after(() => {
+    delete apps.RemoveShortcut;
+    games.splice(0, games.length, ...original);
+  });
+  const def = plugin();
+  t.after(() => def.onDismount());
+  return {created, removed, def};
+}
+
+for (const linked of [true, false]) {
+  test(`Sync All respects completion during matching for a ${linked ? "linked" : "new"} shortcut`, async (t) => {
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    const game = {...games.find(g => g.key === "gog:123")};
+    if (linked) {
+      addInstallShortcut("gog");
+      mappings[game.key].matchSource = "unresolved";
+    }
+    const {def, created} = copyFixture(t, [game]);
+    const panel = await mountElement(t, def.content);
+    await panel.click("Café Racer");
+    await panel.click("Install");
+    const dialog = await mountElement(t, modals[0]);
+    await dialog.click("Install");
+    await panel.click("Back to library");
+    const gate = Promise.withResolvers();
+    matchGate = gate.promise;
+    await panel.click("Sync All Heroic Games");
+    assert.match(panel.content(), /Processing 0\//);
+    game.installed = true;
+    installState.installed[game.key] = {installSizeBytes: plan.disk};
+    download.status = "done";
+    await act(async () => t.mock.timers.tick(1000));
+    assert.equal(writes.length, linked ? 1 : 0);
+    await act(async () => gate.resolve());
+    assert.equal(created.length, linked ? 0 : 1);
+    assert.equal(writes.length, 1);
+    const id = mappings[game.key].shortcutId;
+    assert.match(appDetails.get(id).strLaunchOptions, /--no-gui/);
+    assert.equal(window.appStore.GetAppOverviewByAppID(id).installed, true);
+  });
+}
+
+test("Sync All reconciles an install that finishes while Steam publishes a new shortcut", async (t) => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  const game = {...games.find(g => g.key === "gog:123")};
+  const {def, created} = copyFixture(t, [game]);
+  const panel = await mountElement(t, def.content);
+  await panel.click("Café Racer");
+  await panel.click("Install");
+  const dialog = await mountElement(t, modals[0]);
+  await dialog.click("Install");
+  await panel.click("Back to library");
+  let publish;
+  t.mock.method(window.SteamClient.Apps, "RegisterForAppDetails", (id, cb) => {
+    if (!publish) publish = () => cb(appDetails.get(id));
+    else cb(appDetails.get(id));
+    return {unregister() {}};
+  });
+  await panel.click("Sync All Heroic Games");
+  assert.doesNotMatch(created[0][1], /--no-gui/);
+  installState.installed[game.key] = {installSizeBytes: plan.disk};
+  download.status = "done";
+  await act(async () => t.mock.timers.tick(1000));
+  assert.equal(writes.length, 1);
+  await act(async () => publish());
+  assert.equal(writes.length, 2);
+  assert.match(appDetails.get(mappings[game.key].shortcutId).strLaunchOptions, /--no-gui/);
+});
+
+test("Steam Families availability skips both sync modes without changing metadata", async (t) => {
+  allApps.push({appid: 1145360, app_type: 1, display_name: "Another language",
+    owner_account_id: 2, visible_in_game_list: true, BIsOwned: () => false});
+  const {created, def} = copyFixture(t, [games.at(-1)]);
+  const panel = await mountElement(t, def.content);
+  for (const action of ["Sync Installed to Steam", "Sync All Heroic Games"]) {
+    await panel.click(action);
+    assert.match(panel.content(), /1 already in Steam/);
+  }
+  assert.equal(mappings["nile:123"].shortcutId, null);
+  assert.deepEqual(created, []);
+});
+
+test("first sync chooses installed Heroic copies, then stable store order, even for fresh matches", async (t) => {
+  const [gog, amazon] = games.slice(-2);
+  const rows = [
+    {...gog, title: "Localized name"}, amazon,
+    {...amazon, installed: false, title: "Breathedge", id: "456", key: "nile:456"},
+    {...gog, store: "Epic", runner: "legendary", title: "Breathedge", id: "456", key: "legendary:456"},
+    {...amazon, installed: false, title: "Baldur’s Gate II: Enhanced Edition", id: "789", key: "nile:789"},
+    {...gog, title: "Baldur's Gate II - Enhanced Edition", id: "789", key: "gog:789"},
+  ];
+  for (const row of rows.slice(0, 4)) {
+    freshMatches.set(row.key, {...mappings["nile:123"], heroicKey: row.key,
+      steamAppId: row.id === "123" ? 1145360 : 738520});
+  }
+  delete mappings["nile:123"];
+  const {created, removed, def} = copyFixture(t, rows);
+  const panel = await mountElement(t, def.content);
+  await panel.click("Sync All Heroic Games");
+  assert.equal(created.length, 3);
+  assert.match(panel.content(), /3 duplicate Heroic copies skipped/);
+  for (const key of ["nile:123", "legendary:456", "gog:789"])
+    assert.ok(mappings[key]?.managedByPlugin, key);
+  for (const key of ["gog:123", "nile:456", "nile:789"])
+    assert.ok(!mappings[key]?.shortcutId, key);
+  await panel.click("Sync All Heroic Games");
+  assert.match(panel.content(), /0 added, 3 linked, 3 duplicate Heroic copies skipped/);
+  assert.equal(created.length, 3);
+  assert.deepEqual(removed, []);
+});
+
+test("an existing other-store shortcut blocks a second automatic copy, even in installed-only mode", async (t) => {
+  mappings["gog:123"] = {...mappings["nile:123"], heroicKey: "gog:123"};
+  const existing = addInstallShortcut("gog");
+  const {created, def} = copyFixture(t, games.slice(-2));
+  const panel = await mountElement(t, def.content);
+  await panel.click("Sync Installed to Steam");
+  assert.match(panel.content(), /0 added, 0 linked, 1 duplicate Heroic/);
+  assert.equal(created.length, 0);
+  assert.equal(mappings["gog:123"].shortcutId, existing.appid);
+  await panel.click("Café RacerAmazon");
+  await panel.click("Find Steam shortcut");
+  await panel.click("Add non-Steam shortcut");
+  assert.equal(created.length, 1);
+  assert.match(created[0][1], /runner=nile/);
+});
+
+test("same title with distinct confirmed releases stays separate", async (t) => {
+  mappings["gog:123"] = {...mappings["nile:123"], heroicKey: "gog:123", matchSource: "manual", steamAppId: 22};
+  const {created, def} = copyFixture(t, games.slice(-2));
+  const panel = await mountElement(t, def.content);
+  await panel.click("Sync All Heroic Games");
+  assert.equal(created.length, 2);
+  await panel.click("Review Duplicate Shortcuts");
+  assert.match(panel.content(), /No duplicate plugin shortcuts/);
+});
+
+test("duplicate review requires confirmation, keeps the installed copy and never deletes on sync", async (t) => {
+  mappings["gog:123"] = {...mappings["nile:123"], heroicKey: "gog:123"};
+  const extra = addInstallShortcut("gog");
+  const keep = addInstallShortcut("nile");
+  const {removed, def} = copyFixture(t, games.slice(-2));
+  const panel = await mountElement(t, def.content);
+  await panel.click("Sync All Heroic Games");
+  await panel.click("Review Duplicate Shortcuts");
+  assert.match(panel.content(), /Keep Amazon/);
+  await panel.click("Remove GOG shortcut");
+  await panel.click("Cancel");
+  assert.deepEqual(removed, []);
+  await panel.click("Remove GOG shortcut");
+  await panel.click("Confirm removal");
+  assert.deepEqual(removed, [extra.appid]);
+  assert.equal(mappings["nile:123"].shortcutId, keep.appid);
+  assert.equal(mappings["gog:123"].shortcutId, null);
+  assert.match(panel.content(), /No duplicate plugin shortcuts/);
+});
+
+test("duplicate review refuses disappearing alternatives and customized shortcuts", async (t) => {
+  const app = addInstallShortcut("nile");
+  const steam = {appid: 1145360, app_type: 1, BIsOwned: () => true};
+  allApps.push(steam);
+  const {removed, def} = copyFixture(t, [games.at(-1)]);
+  const panel = await mountElement(t, def.content);
+  await panel.click("Review Duplicate Shortcuts");
+  await panel.click("Remove Amazon shortcut");
+  allApps.pop();
+  await panel.click("Confirm removal");
+  assert.deepEqual(removed, []);
+  await panel.click("Back to library");
+  allApps.push(steam);
+  await panel.click("Review Duplicate Shortcuts");
+  await panel.click("Remove Amazon shortcut");
+  appDetails.get(app.appid).strLaunchOptions += " --custom";
+  await panel.click("Confirm removal");
+  assert.deepEqual(removed, []);
+  assert.match(panel.content(), /Skipped/);
+});
+
+test("an alternate shortcut added during matching is included in the final duplicate check", async (t) => {
+  const rows = games.slice(-2);
+  delete mappings["nile:123"];
+  const gate = Promise.withResolvers();
+  matchGate = gate.promise;
+  const {created, def} = copyFixture(t, rows);
+  const panel = await mountElement(t, def.content);
+  await panel.click("Sync Installed to Steam");
+  assert.match(panel.content(), /Processing 0\/1/);
+  addInstallShortcut("gog");
+  await act(async () => gate.resolve());
+  assert.deepEqual(created, []);
+  assert.match(panel.content(), /1 duplicate Heroic copy skipped/);
+});
+
+test("duplicate review preserves user-created shortcuts even when another copy is installed", async (t) => {
+  mappings["gog:123"] = {...mappings["nile:123"], heroicKey: "gog:123"};
+  const keep = addInstallShortcut("gog");
+  mappings["gog:123"].managedByPlugin = false;
+  const extra = addInstallShortcut("nile");
+  const {removed, def} = copyFixture(t, games.slice(-2));
+  const panel = await mountElement(t, def.content);
+  await panel.click("Review Duplicate Shortcuts");
+  assert.match(panel.content(), /Keep GOG/);
+  assert.ok(!panel.labels().includes("Remove GOG shortcut"));
+  await panel.click("Remove Amazon shortcut");
+  await panel.click("Confirm removal");
+  assert.deepEqual(removed, [extra.appid]);
+  assert.equal(mappings["gog:123"].shortcutId, keep.appid);
+  assert.equal(mappings["gog:123"].managedByPlugin, false);
+});
+
+test("Quick Access remount during an active bulk sync preserves progress and Cancel Sync", async (t) => {
+  const rows = games.slice(-2);
+  delete mappings["nile:123"];
+  const gate = Promise.withResolvers();
+  matchGate = gate.promise;
+  const {created, def} = copyFixture(t, rows);
+  const firstMount = await mountElement(t, def.content);
+  await firstMount.click("Sync Installed to Steam");
+  assert.match(firstMount.content(), /Processing 0\/1/);
+  await firstMount.unmount();
+
+  const remounted = await mountElement(t, def.content);
+  assert.match(remounted.content(), /Processing 0\/1/);
+  assert.ok(remounted.labels().includes("Cancel Sync"));
+  await remounted.click("Cancel Sync");
+  await act(async () => gate.resolve());
+  assert.deepEqual(created, []);
+});
+
+test("a throwing modal Close during dismount does not abort teardown of earlier hooks", async (t) => {
+  const originalShowModal = globalThis.DFL.showModal;
+  t.after(() => { globalThis.DFL.showModal = originalShowModal; });
+  globalThis.DFL.showModal = (el) => {
+    modals.push(el);
+    return { Close() { throw Error("modal already disposed"); } };
+  };
+  const {def} = copyFixture(t, [{...games.at(-2), installed: false}]);
+  const panel = await mountElement(t, def.content);
+  await panel.click("Café Racer");
+  await panel.click("Install");
+  assert.equal(modals.length, 1);
+  assert.doesNotThrow(() => def.onDismount());
+  assert.equal(globalThis.window.__HEROIC_INTEGRATION__, undefined);
 });

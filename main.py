@@ -1,4 +1,4 @@
-"""Decky backend for Heroic Integration: read-only Heroic adapter, identity matcher & metadata cache."""
+"""Decky backend for Heroic library, installer, identity matching and metadata."""
 from __future__ import annotations
 
 import asyncio
@@ -22,6 +22,7 @@ from py_modules.heroic import (  # noqa: E402
     FLATPAK_CACHE,
     NATIVE_CACHE,
     detect_capabilities,
+    installation_state,
     snapshot,
 )
 from py_modules.matcher import (  # noqa: E402
@@ -36,6 +37,7 @@ from py_modules.metadata import (  # noqa: E402
     search_steam_store,
 )
 from py_modules.storage import Storage  # noqa: E402
+from py_modules.downloads import Downloads  # noqa: E402
 
 CACHE = FLATPAK_CACHE
 HEROIC_KEY_RE = re.compile(r"^(legendary|gog|nile):[A-Za-z0-9_.-]{1,200}$")
@@ -69,9 +71,19 @@ def _validate_heroic_key(heroic_key: Any) -> str:
     return heroic_key
 
 
+def _is_shortcut_id(value: Any) -> bool:
+    return type(value) is int and 0 < value <= 0xFFFFFFFF
+
+
 class Plugin:
     def __init__(self, db_path: Optional[Path] = None) -> None:
         self._storage: Optional[Storage] = Storage(db_path) if db_path else None
+        self._downloads: Optional[Downloads] = None
+
+    def _installer(self) -> Downloads:
+        if self._downloads is None:
+            self._downloads = Downloads(_resolve_user_home(), self._get_storage().db_path.parent)
+        return self._downloads
 
     def _get_storage(self) -> Storage:
         storage = getattr(self, "_storage", None)
@@ -91,7 +103,7 @@ class Plugin:
                     pass
 
     def _active_cache_dir(self) -> Path:
-        home = _resolve_user_home()
+        home = _resolve_user_home().resolve()
         flatpak_dir = home / FLATPAK_CACHE
         if flatpak_dir.is_dir():
             return flatpak_dir
@@ -100,10 +112,15 @@ class Plugin:
             return native_dir
         return flatpak_dir
 
+    def _blocked_installs(self, cache: Path) -> dict:
+        service = self._downloads
+        return service.blocked.copy() if service and cache == service.cache else {}
+
     def _read_library_sync(self) -> Dict[str, Any]:
         home = _resolve_user_home()
         caps = detect_capabilities(home)
-        snap = snapshot(Path(caps["cacheDirectory"]))
+        cache = Path(caps["cacheDirectory"])
+        snap = snapshot(cache, blocked=self._blocked_installs(cache))
         storage = self._get_storage()
         mappings = storage.get_all_mappings()
         summaries = storage.get_all_cached_metadata_summaries()
@@ -116,7 +133,8 @@ class Plugin:
         }
 
     def _find_game_sync(self, heroic_key: str) -> Optional[Dict[str, Any]]:
-        snap = snapshot(self._active_cache_dir())
+        cache = self._active_cache_dir()
+        snap = snapshot(cache, blocked=self._blocked_installs(cache))
         for g in snap["games"]:
             if g.get("key") == heroic_key:
                 return g
@@ -432,7 +450,7 @@ class Plugin:
         out: Dict[str, Dict[str, Any]] = {}
         for key, item in mappings.items():
             shortcut_id = item.get("shortcutId")
-            if not isinstance(shortcut_id, int) or shortcut_id <= 0:
+            if not _is_shortcut_id(shortcut_id):
                 continue
             runner, _, app_name = key.partition(":")
             out[str(shortcut_id)] = {
@@ -448,10 +466,12 @@ class Plugin:
     # ---- Decky lifecycle & RPC methods ----
 
     async def _main(self):
-        self._get_storage()
+        self._installer()
         self._log("info", "Heroic Integration backend initialized.")
 
     async def _unload(self):
+        if self._downloads:
+            await self._downloads.close()
         storage = getattr(self, "_storage", None)
         if storage is not None:
             storage.close()
@@ -460,7 +480,28 @@ class Plugin:
         return await asyncio.to_thread(self._match_batch_sync, heroic_keys)
 
     async def library(self):
+        self._installer()
         return await asyncio.to_thread(self._read_library_sync)
+
+    async def installation_state(self):
+        self._installer()
+        cache = await asyncio.to_thread(self._active_cache_dir)
+        return await asyncio.to_thread(installation_state, cache, blocked=self._blocked_installs(cache))
+
+    async def prepare_install(self, heroic_key: str):
+        return await self._installer().prepare(_validate_heroic_key(heroic_key))
+
+    async def start_install(self, heroic_key: str, token: str, drive: str):
+        return await self._installer().start(_validate_heroic_key(heroic_key), token, drive)
+
+    async def download_status(self):
+        return self._installer().job
+
+    async def cancel_install(self, token: str):
+        return await self._installer().cancel(token)
+
+    async def dismiss_download(self, token: str):
+        return await self._installer().dismiss(token)
 
     async def get_capabilities(self):
         return await asyncio.to_thread(detect_capabilities, _resolve_user_home())
@@ -501,29 +542,21 @@ class Plugin:
         key = _validate_heroic_key(heroic_key)
         sid: Optional[int] = None
         if shortcut_id is not None:
-            if isinstance(shortcut_id, bool) or not isinstance(shortcut_id, int) or shortcut_id <= 0:
+            if not _is_shortcut_id(shortcut_id):
                 raise ValueError("Invalid shortcut ID")
             sid = shortcut_id
         managed = bool(managed_by_plugin) if isinstance(managed_by_plugin, bool) else None
         return await asyncio.to_thread(self._get_storage().record_shortcut_id, key, sid, managed)
 
     async def sync_shortcut_mappings(self, pairs: Dict[str, Optional[int]]):
-        def _sync() -> int:
-            storage = self._get_storage()
-            updated = 0
-            if not isinstance(pairs, dict):
-                return 0
-            for raw_key, raw_sid in pairs.items():
-                try:
-                    key = _validate_heroic_key(raw_key)
-                except ValueError:
-                    continue
-                sid = raw_sid if isinstance(raw_sid, int) and not isinstance(raw_sid, bool) and raw_sid > 0 else None
-                storage.record_shortcut_id(key, sid)
-                updated += 1
-            return updated
-
-        return await asyncio.to_thread(_sync)
+        if not isinstance(pairs, dict):
+            return 0
+        valid = {
+            key: sid for key, sid in pairs.items()
+            if isinstance(key, str) and HEROIC_KEY_RE.fullmatch(key)
+            and (sid is None or _is_shortcut_id(sid))
+        }
+        return await asyncio.to_thread(self._get_storage().sync_shortcut_ids, valid)
 
     async def get_artwork_data(self, heroic_key: str):
         return await asyncio.to_thread(self._get_artwork_data_sync, heroic_key)

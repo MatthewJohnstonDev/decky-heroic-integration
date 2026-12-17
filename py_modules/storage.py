@@ -276,49 +276,53 @@ class Storage:
             ).fetchone()
         return self._row_to_mapping(row)
 
+    # Only creation can explicitly confer ownership. A scan may retain it for
+    # the same ID, but never transfer it to another copy of the same game.
+    _RECORD_SHORTCUT = """
+        INSERT INTO identity_mappings (heroic_key, shortcut_id, managed_by_plugin, updated_at)
+        VALUES (:key, :sid, COALESCE(:managed, 0), :now)
+        ON CONFLICT(heroic_key) DO UPDATE SET
+            shortcut_id = excluded.shortcut_id,
+            managed_by_plugin = CASE
+                WHEN excluded.shortcut_id IS NULL THEN 0
+                WHEN :managed IS NOT NULL THEN :managed
+                WHEN shortcut_id = excluded.shortcut_id THEN managed_by_plugin
+                ELSE 0 END,
+            updated_at = excluded.updated_at
+        WHERE shortcut_id IS NOT excluded.shortcut_id OR :managed IS NOT NULL
+    """
+
+    def sync_shortcut_ids(self, pairs: Dict[str, Optional[int]]) -> int:
+        """Commit a scan in one transaction, leaving catalogue matches alone."""
+        now = int(time.time())
+        with self._lock:
+            conn = self._connect()
+            with conn:
+                conn.executemany(self._RECORD_SHORTCUT, (
+                    {"key": key, "sid": sid, "managed": None, "now": now}
+                    for key, sid in pairs.items()
+                ))
+        return len(pairs)
+
     def record_shortcut_id(
         self,
         heroic_key: str,
         shortcut_id: Optional[int],
         managed_by_plugin: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """Update the local Steam shortcut ID without altering Steam catalogue match fields."""
-        now = int(time.time())
         with self._lock:
             conn = self._connect()
-            existing = conn.execute(
-                "SELECT * FROM identity_mappings WHERE heroic_key = ?",
-                (heroic_key,),
-            ).fetchone()
-            if existing:
-                if shortcut_id is None:
-                    managed_val = 0
-                elif managed_by_plugin is not None:
-                    managed_val = 1 if managed_by_plugin else 0
-                else:
-                    managed_val = int(existing["managed_by_plugin"])
-                conn.execute(
-                    "UPDATE identity_mappings SET shortcut_id = ?, managed_by_plugin = ?, updated_at = ? WHERE heroic_key = ?",
-                    (shortcut_id, managed_val, now, heroic_key),
-                )
-            else:
-                managed_val = 1 if (shortcut_id is not None and managed_by_plugin) else 0
-                conn.execute(
-                    """
-                    INSERT INTO identity_mappings
-                        (heroic_key, steam_app_id, match_source, confidence, steam_title, shortcut_id, managed_by_plugin, candidates_json, updated_at)
-                    VALUES (?, NULL, 'unresolved', 0.0, NULL, ?, ?, '[]', ?)
-                    """,
-                    (heroic_key, shortcut_id, managed_val, now),
-                )
-            conn.commit()
+            with conn:
+                conn.execute(self._RECORD_SHORTCUT, {
+                    "key": heroic_key,
+                    "sid": shortcut_id,
+                    "managed": managed_by_plugin if shortcut_id is not None else False,
+                    "now": int(time.time()),
+                })
             row = conn.execute(
-                "SELECT * FROM identity_mappings WHERE heroic_key = ?",
-                (heroic_key,),
+                "SELECT * FROM identity_mappings WHERE heroic_key = ?", (heroic_key,)
             ).fetchone()
         return self._row_to_mapping(row)
-
-    # ---- Steam metadata cache (bounded) ----
 
     def get_metadata(self, steam_app_id: int, max_age: int = METADATA_TTL_SECONDS) -> Optional[Dict[str, Any]]:
         now = int(time.time())

@@ -23,7 +23,7 @@ export function updateInteropMappings(
 
   if (mappings) {
     for (const [heroicKey, m] of Object.entries(mappings)) {
-      const sid = liveShortcuts?.[heroicKey] ?? m.shortcutId;
+      const sid = liveShortcuts ? liveShortcuts[heroicKey] : m.shortcutId;
       if (typeof sid !== "number" || !Number.isInteger(sid) || sid <= 0) continue;
       const idx = heroicKey.indexOf(":");
       if (idx <= 0) continue;

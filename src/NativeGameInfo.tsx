@@ -1,10 +1,7 @@
+import { findStoreBuilder } from "./native/discovery";
+import { RoutePatches, safeWrapMethod } from "./native/patch";
 import { routerHook } from "@decky/api";
-import {
-  afterPatch,
-  createReactTreePatcher,
-  findInReactTree,
-  findModuleExport,
-} from "@decky/ui";
+import { createReactTreePatcher, findInReactTree } from "@decky/ui";
 import {
   cloneElement,
   isValidElement,
@@ -12,7 +9,8 @@ import {
   useEffect,
   useMemo,
 } from "react";
-import { api, updateMappingInSession, useLibrarySession } from "./api";
+import { api } from "./api";
+import { updateMappingInSession, useLibrarySession } from "./session";
 import {
   getHeroicGameByShortcutId,
   getSteamAppIdByShortcutId,
@@ -20,17 +18,12 @@ import {
   getNativeRegistrySnapshot,
 } from "./nativeSteam";
 import { heroicKeyOf } from "./steam";
+import { DownloadRow } from "./InstallDialog";
 
 // Game Info builds its quick links before Navigation sees them. Keep Steam's
 // URL builder, including its tracking arguments and parental controls.
 export function installGameInfoStorePatch() {
-  return installStoreBuilderPatch(
-    findModuleExport(
-      (value) =>
-        typeof value?.BuildStoreAppURL === "function" &&
-        typeof value?.BuildStoreAppDlcURL === "function",
-    ),
-  );
+  return installStoreBuilderPatch(findStoreBuilder());
 }
 
 type OverviewProps = {
@@ -75,9 +68,12 @@ function HeroicOverview({
     };
   }, [key, session.settings.injectIntoNativeLibrary]);
 
+  // A changed details reference makes the MobX panel re-evaluate the action
+  // button when Heroic finishes installing, even without a Steam download.
+  const installed = game?.installed;
   const compat = summary?.deckCompat;
   const enriched = useMemo(() => {
-    if (!compat) return details;
+    if (!compat) return Object.create(details);
     const fields: PropertyDescriptorMap = {};
     const reports = {
       vecDeckCompatTestResults: compat,
@@ -87,18 +83,20 @@ function HeroicOverview({
     };
     for (const [field, report] of Object.entries(reports)) {
       const existing = details[field];
-      if (!report || (Array.isArray(existing) && existing.length)) continue;
-      const results = report.checks.flatMap(({ locToken, displayType }) =>
-        locToken && typeof displayType === "number"
-          ? [{ test_result: displayType, test_loc_token: locToken }]
+      if (
+        !Array.isArray(report?.checks) ||
+        (Array.isArray(existing) && existing.length)
+      )
+        continue;
+      const results = report.checks.flatMap((check) =>
+        check?.locToken && typeof check.displayType === "number"
+          ? [{ test_result: check.displayType, test_loc_token: check.locToken }]
           : [],
       );
       if (results.length) fields[field] = { value: results };
     }
-    return Object.keys(fields).length
-      ? Object.create(details, fields)
-      : details;
-  }, [details, compat]);
+    return Object.create(details, fields);
+  }, [details, compat, installed]);
   useEffect(() => {
     const counts = ["Deck", "SteamOS", "SteamMachine", "SteamFrame"].map(
       (name) =>
@@ -110,14 +108,20 @@ function HeroicOverview({
       )
       .catch(() => {});
   }, [overview.appid, steamId, enriched]);
-  return session.settings.injectIntoNativeLibrary && enriched !== details
-    ? cloneElement(original, { details: enriched })
-    : original;
+  if (!key || !session.settings.injectIntoNativeLibrary) return original;
+  return (
+    <>
+      <DownloadRow gameKey={key} activeOnly />
+      {cloneElement(original, { details: enriched })}
+    </>
+  );
 }
 
 const appRoute = "/library/app/:appid";
 
 export function installNativeAppPagePatch(): () => void {
+  let active = true;
+  const routes = new RoutePatches();
   let reportedMissing = false;
   const reportMissing = (stage: string) => {
     if (reportedMissing) return;
@@ -125,98 +129,124 @@ export function installNativeAppPagePatch(): () => void {
     void api.logDiagnostic(`Overview unavailable: ${stage}`).catch(() => {});
   };
   const patch = routerHook.addPatch(appRoute, (tree: any) => {
-    const route = findInReactTree(
-      tree,
-      (node: any) => typeof node?.renderFunc === "function",
-    );
-    if (!route) {
-      reportMissing("route");
-      return tree;
-    }
-    const patchPage = createReactTreePatcher(
-      [
-        (root) =>
-          findInReactTree(
-            root,
-            (node: any) => node?.props?.children?.props?.overview,
-          )?.props?.children,
-      ],
-      (_, page) => {
-        try {
-          const isPanel = (node: any) => {
-            const props = node?.props?.children?.props;
-            return (
-              node?.props?.navRef !== undefined &&
-              props?.overview?.appid &&
-              props.details &&
-              props.bFastRender !== undefined
+    if (!active) return tree;
+    try {
+      const route = findInReactTree(
+        tree,
+        (node: any) => typeof node?.renderFunc === "function",
+      );
+      if (!route) {
+        reportMissing("route");
+        return tree;
+      }
+      if (routes.has(route)) return tree;
+      const patchPage = createReactTreePatcher(
+        [
+          (root) =>
+            findInReactTree(
+              root,
+              (node: any) => node?.props?.children?.props?.overview,
+            )?.props?.children,
+        ],
+        (_, page) => {
+          if (!active || !getNativeRegistrySnapshot().enabled) return page;
+          try {
+            const isPanel = (node: any) => {
+              const props = node?.props?.children?.props;
+              return (
+                node?.props?.navRef !== undefined &&
+                props?.overview?.appid &&
+                props.details &&
+                props.bFastRender !== undefined
+              );
+            };
+            const parent = findInReactTree(
+              page,
+              (node: any) =>
+                Array.isArray(node?.props?.children) &&
+                node.props.children.some(isPanel),
             );
-          };
-          const parent = findInReactTree(
-            page,
-            (node: any) =>
-              Array.isArray(node?.props?.children) &&
-              node.props.children.some(isPanel),
-          );
-          const rows = parent?.props?.children;
-          if (!rows) {
-            reportMissing("panel");
-            return page;
-          }
-          if (!getNativeRegistrySnapshot().enabled) return page;
-          const index = rows.findIndex(isPanel);
-          const panel = rows[index];
-          const original: ReactElement<OverviewProps> = panel.props.children;
-          const id = original.props.overview.appid;
-          if (
-            !getHeroicGameByShortcutId(id) ||
-            original.type === HeroicOverview
-          )
-            return page;
-          // Preserve the focus panel, its navRef and sibling plugins' rows.
-          const wrapped = (
-            <HeroicOverview {...original.props} original={original} />
-          );
-          rows[index] = cloneElement(panel, undefined, wrapped);
-          // Only adapt existing companion widgets. Steam's page, launch controls,
-          // and shortcut route must continue to receive the local identity.
-          const steamId = getSteamAppIdByShortcutId(id);
-          if (steamId) {
-            for (const [i, row] of rows.entries()) {
-              if (
-                !isValidElement<{
-                  id?: string;
-                  appId?: string | number;
-                  isSteamGame?: boolean;
-                }>(row)
-              )
-                continue;
-              if (
-                typeof row.type === "function" &&
-                row.type.name === "ProtonMedal" &&
-                !row.props.appId
-              ) {
-                rows[i] = cloneElement(row, { appId: String(steamId) });
-              } else if (
-                row.props.id === "hltb-for-deck" &&
-                row.props.appId === id
-              ) {
-                rows[i] = cloneElement(row, {
-                  appId: steamId,
-                  isSteamGame: true,
-                });
+            const rows = parent?.props?.children;
+            if (!rows) {
+              reportMissing("panel");
+              return page;
+            }
+            const index = rows.findIndex(isPanel);
+            const panel = rows[index];
+            const original: ReactElement<OverviewProps> = panel.props.children;
+            const id = original.props.overview.appid;
+            if (
+              !getHeroicGameByShortcutId(id) ||
+              original.type === HeroicOverview
+            )
+              return page;
+            // Preserve the focus panel, its navRef and sibling plugins' rows.
+            const wrapped = (
+              <HeroicOverview {...original.props} original={original} />
+            );
+            rows[index] = cloneElement(panel, undefined, wrapped);
+            // Only adapt existing companion widgets. Steam's page, launch controls,
+            // and shortcut route must continue to receive the local identity.
+            const steamId = getSteamAppIdByShortcutId(id);
+            if (steamId) {
+              for (const [i, row] of rows.entries()) {
+                if (
+                  !isValidElement<{
+                    id?: string;
+                    appId?: string | number;
+                    isSteamGame?: boolean;
+                  }>(row)
+                )
+                  continue;
+                if (
+                  typeof row.type === "function" &&
+                  row.type.name === "ProtonMedal" &&
+                  !row.props.appId
+                ) {
+                  rows[i] = cloneElement(row, { appId: String(steamId) });
+                } else if (
+                  row.props.id === "hltb-for-deck" &&
+                  row.props.appId === id
+                ) {
+                  rows[i] = cloneElement(row, {
+                    appId: steamId,
+                    isSteamGame: true,
+                  });
+                }
               }
             }
+          } catch {
+            reportMissing("insertion");
           }
-        } catch {
-          reportMissing("insertion");
-        }
-        return page;
-      },
-      "Heroic app overview",
-    );
-    afterPatch(route, "renderFunc", patchPage);
+          return page;
+        },
+        "Heroic app overview",
+      );
+      const remove = safeWrapMethod(
+        route,
+        "renderFunc",
+        (original) =>
+          function (this: unknown, ...args: unknown[]) {
+            const tree = original.apply(this, args);
+            if (!active || !getNativeRegistrySnapshot().enabled) return tree;
+            try {
+              return patchPage(args, tree);
+            } catch {
+              reportMissing("render");
+              return tree;
+            }
+          },
+      );
+      if (remove) routes.set(route, remove);
+      else reportMissing("locked route");
+    } catch {
+      reportMissing("route patch");
+    }
     return tree;
   });
-  return () => routerHook.removePatch(appRoute, patch);
+  return () => {
+    active = false;
+    routes.clear();
+    routerHook.removePatch(appRoute, patch);
+  };
 }

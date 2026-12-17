@@ -1,19 +1,11 @@
+import { performShortcutAction, syncShortcutArt } from "./shortcuts";
+import { DownloadRow, showInstaller } from "./InstallDialog";
+import { api } from "./api";
 import { DialogButton, Focusable, Navigation, showModal } from "@decky/ui";
-import { useEffect, useState } from "react";
-import {
-  api,
-  getSession,
-  updateMappingInSession,
-  updateShortcutInSession,
-} from "./api";
+import { useEffect, useRef, useState } from "react";
+import { getSession, sessionSignal, updateMappingInSession } from "./session";
 import { MatchModal } from "./MatchModal";
-import {
-  applyShortcutArtwork,
-  heroicKeyOf,
-  openHeroicLauncher,
-  prepare,
-  type Host,
-} from "./steam";
+import { heroicKeyOf, openHeroicLauncher, type Host } from "./steam";
 import { deckCompatColor, protonTierColor, storeAccent } from "./styles";
 import type { Game, IdentityMapping, SteamMetadata } from "./types";
 
@@ -38,36 +30,34 @@ function matchLabel(mapping: IdentityMapping | null): string {
 export function GameDetailView({
   host,
   game,
-  initialMapping,
-  initialShortcutId,
+  mapping,
+  shortcutId,
   onBack,
   onLibraryRefresh,
 }: {
   host: Host;
   game: Game;
-  initialMapping: IdentityMapping | null;
-  initialShortcutId: number | null;
+  mapping: IdentityMapping | null;
+  shortcutId: number | null;
   onBack: () => void;
   onLibraryRefresh: () => Promise<void>;
 }) {
   const key = heroicKeyOf(game);
-  const [mapping, setMapping] = useState<IdentityMapping | null>(initialMapping);
   const [metadata, setMetadata] = useState<SteamMetadata | null>(null);
-  const [shortcutId, setShortcutId] = useState<number | null>(
-    initialShortcutId ?? initialMapping?.shortcutId ?? null,
-  );
   const [loadingMeta, setLoadingMeta] = useState(true);
   const [offline, setOffline] = useState(false);
   const [metaError, setMetaError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [statusMessage, setStatusMessage] = useState("");
+  const loadRequestRef = useRef(0);
 
   async function loadMetadata(forceRefresh = false) {
+    const requestId = ++loadRequestRef.current;
     setLoadingMeta(true);
     setMetaError(null);
     try {
       const res = await api.getGameMetadata(key, forceRefresh);
-      setMapping(res.mapping);
+      if (requestId !== loadRequestRef.current) return;
       setMetadata(res.metadata);
       setOffline(Boolean(res.offline));
       setMetaError(res.error ?? null);
@@ -75,32 +65,41 @@ export function GameDetailView({
         updateMappingInSession(res.mapping, res.metadata);
       }
     } catch (e) {
+      if (requestId !== loadRequestRef.current) return;
       setOffline(true);
-      setMetaError(e instanceof Error ? e.message : "Could not reach backend metadata service.");
+      setMetaError(
+        e instanceof Error
+          ? e.message
+          : "Could not reach backend metadata service.",
+      );
     } finally {
-      setLoadingMeta(false);
+      if (requestId === loadRequestRef.current) setLoadingMeta(false);
     }
   }
 
   useEffect(() => {
     void loadMetadata(false);
+    return () => {
+      loadRequestRef.current++;
+    };
   }, [key]);
 
-  async function syncArt(sid: number, quiet = false): Promise<void> {
+  async function syncArt(sid: number): Promise<void> {
     try {
-      const art = await api.getArtworkData(key);
-      const res = await applyShortcutArtwork(host, sid, art);
-      if (!quiet) {
-        if (!res.supported) {
-          setStatusMessage("Steam custom artwork API is unavailable on this client.");
-        } else if (res.applied.length > 0) {
-          setStatusMessage(`Applied Steam shortcut artwork (${res.applied.join(", ")}).`);
-        } else {
-          setStatusMessage("No downloadable artwork available right now.");
-        }
+      const res = await syncShortcutArt(host, game, sid);
+      if (!res.supported) {
+        setStatusMessage(
+          "Steam custom artwork API is unavailable on this client.",
+        );
+      } else if (res.applied.length > 0) {
+        setStatusMessage(
+          `Applied Steam shortcut artwork (${res.applied.join(", ")}).`,
+        );
+      } else {
+        setStatusMessage("No downloadable artwork available right now.");
       }
     } catch {
-      if (!quiet) setStatusMessage("Could not sync artwork to Steam shortcut.");
+      setStatusMessage("Could not sync artwork to Steam shortcut.");
     }
   }
 
@@ -108,29 +107,16 @@ export function GameDetailView({
     setBusy(true);
     setStatusMessage("");
     try {
-      const fresh = await api.library();
-      const current = fresh.games.find(
-        (g) => g.runner === game.runner && g.id === game.id,
+      const id = await performShortcutAction(
+        host,
+        game,
+        mode === "play" && !shortcutId ? "createAndPlay" : mode,
       );
-      if (!current?.installed) {
-        throw Error("Installation status changed in Heroic. Refresh the library.");
-      }
-      const id = await prepare(host, current, mode === "create" || mode === "play");
       if (!id) {
-        setStatusMessage("Shortcut missing. Create a Steam shortcut first.");
+        setStatusMessage("Shortcut missing. Refresh the library.");
         return;
       }
-      const isNew = shortcutId !== id;
-      setShortcutId(id);
-      updateShortcutInSession(key, id);
-      void api.recordShortcutMapping(key, id).catch(() => {});
-
-      if (isNew && getSession().settings.autoApplyArtwork) {
-        void syncArt(id, true);
-      }
-
       if (mode === "play") {
-        host.SteamClient.Apps.RunGame(String(id), "", -1, 200);
         setStatusMessage("Launch requested through Steam + Heroic.");
       } else if (mode === "page") {
         Navigation.Navigate(`/library/app/${id}`);
@@ -151,8 +137,16 @@ export function GameDetailView({
     setBusy(true);
     setStatusMessage("");
     try {
-      const res = await openHeroicLauncher(host, getSession().heroicLauncherAppId);
+      const res = await openHeroicLauncher(
+        host,
+        getSession().heroicLauncherAppId,
+        sessionSignal(),
+      );
       setStatusMessage(res.message);
+    } catch (error) {
+      setStatusMessage(
+        error instanceof Error ? error.message : "Could not open Heroic.",
+      );
     } finally {
       setBusy(false);
     }
@@ -164,8 +158,11 @@ export function GameDetailView({
         game={game}
         initialMapping={mapping}
         onMatched={(nextMap, nextMeta) => {
-          setMapping(nextMap);
+          loadRequestRef.current++;
+          setLoadingMeta(false);
           setMetadata(nextMeta);
+          setOffline(false);
+          setMetaError(null);
           setStatusMessage(
             nextMap.steamAppId
               ? `Saved manual Steam match #${nextMap.steamAppId}.`
@@ -176,10 +173,19 @@ export function GameDetailView({
     );
   }
 
-  const heroArt = metadata?.heroImage || game.artBackground || metadata?.headerImage || game.artCover;
-  const coverArt = metadata?.gridImage || game.artSquare || game.artCover || metadata?.capsuleImage;
+  const heroArt =
+    metadata?.heroImage ||
+    game.artBackground ||
+    metadata?.headerImage ||
+    game.artCover;
+  const coverArt =
+    metadata?.gridImage ||
+    game.artSquare ||
+    game.artCover ||
+    metadata?.capsuleImage;
   const description = metadata?.shortDescription || game.description;
-  const genres = (metadata?.genres?.length ? metadata.genres : game.genres) ?? [];
+  const genres =
+    (metadata?.genres?.length ? metadata.genres : game.genres) ?? [];
 
   return (
     <Focusable onCancel={onBack}>
@@ -214,16 +220,21 @@ export function GameDetailView({
         </div>
       </Focusable>
 
-      {statusMessage && <div className="dhi-status-banner">{statusMessage}</div>}
+      {statusMessage && (
+        <div className="dhi-status-banner">{statusMessage}</div>
+      )}
       {offline && (
         <div className="dhi-warning-banner">
-          Offline or Steam metadata unreachable — showing cached and Heroic local info.
+          Offline or Steam metadata unreachable — showing cached and Heroic
+          local info.
           {metaError ? ` (${metaError})` : ""}
         </div>
       )}
 
       <div className="dhi-detail-hero">
-        {heroArt && <img className="dhi-detail-backdrop" src={heroArt} alt="" />}
+        {heroArt && (
+          <img className="dhi-detail-backdrop" src={heroArt} alt="" />
+        )}
         <div className="dhi-detail-hero-inner">
           <div className="dhi-detail-cover">
             {coverArt ? (
@@ -233,10 +244,20 @@ export function GameDetailView({
             )}
           </div>
           <div className="dhi-detail-main">
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                gap: 8,
+                alignItems: "center",
+              }}
+            >
               <span
                 className="dhi-badge"
-                style={{ borderColor: storeAccent(game.store), color: storeAccent(game.store) }}
+                style={{
+                  borderColor: storeAccent(game.store),
+                  color: storeAccent(game.store),
+                }}
               >
                 {game.store} (Heroic)
               </span>
@@ -268,6 +289,7 @@ export function GameDetailView({
               {game.developer ? ` · ${game.developer}` : ""}
             </div>
 
+            <DownloadRow gameKey={key} activeOnly />
             <Focusable flow-children="row" className="dhi-detail-actions">
               {game.installed ? (
                 <>
@@ -298,7 +320,7 @@ export function GameDetailView({
                       <DialogButton
                         className="dhi-btn-secondary"
                         disabled={busy}
-                        onClick={() => void syncArt(shortcutId, false)}
+                        onClick={() => void syncArt(shortcutId)}
                       >
                         Sync Artwork to Steam
                       </DialogButton>
@@ -309,6 +331,25 @@ export function GameDetailView({
                 <>
                   <DialogButton
                     className="dhi-btn-primary"
+                    disabled={busy}
+                    onClick={() => showInstaller({ host, game })}
+                  >
+                    Install
+                  </DialogButton>
+                  {shortcutId &&
+                    getSession().settings.injectIntoNativeLibrary && (
+                      <DialogButton
+                        className="dhi-btn-secondary"
+                        disabled={busy}
+                        onClick={() =>
+                          Navigation.Navigate(`/library/app/${shortcutId}`)
+                        }
+                      >
+                        Open Steam game page
+                      </DialogButton>
+                    )}
+                  <DialogButton
+                    className="dhi-btn-secondary"
                     disabled={busy}
                     onClick={() => void handleOpenHeroic()}
                   >
@@ -355,7 +396,14 @@ export function GameDetailView({
                 "Metadata, reviews, and compatibility reflect the Steam release and may differ from your Epic, GOG, or Amazon build."}
             </div>
 
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginBottom: 12 }}>
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                gap: 10,
+                marginBottom: 12,
+              }}
+            >
               {metadata.deckCompat && (
                 <span
                   className="dhi-badge"
@@ -380,36 +428,62 @@ export function GameDetailView({
                   }}
                 >
                   ProtonDB: {metadata.protonDb.tier}
-                  {metadata.protonDb.total ? ` (${metadata.protonDb.total})` : ""}
+                  {metadata.protonDb.total
+                    ? ` (${metadata.protonDb.total})`
+                    : ""}
                 </span>
               )}
               {metadata.reviews && (
-                <span className="dhi-badge" style={{ fontSize: 12, padding: "5px 10px" }}>
-                  Steam Reviews: {metadata.reviews.scoreDesc} ({metadata.reviews.percent}% of{" "}
+                <span
+                  className="dhi-badge"
+                  style={{ fontSize: 12, padding: "5px 10px" }}
+                >
+                  Steam Reviews: {metadata.reviews.scoreDesc} (
+                  {metadata.reviews.percent}% of{" "}
                   {metadata.reviews.total.toLocaleString()})
                 </span>
               )}
               {typeof metadata.metacritic === "number" && (
-                <span className="dhi-badge" style={{ fontSize: 12, padding: "5px 10px" }}>
+                <span
+                  className="dhi-badge"
+                  style={{ fontSize: 12, padding: "5px 10px" }}
+                >
                   Metacritic: {metadata.metacritic}
                 </span>
               )}
             </div>
 
             {description && (
-              <p style={{ fontSize: 14, lineHeight: 1.5, color: "#dce8f4", margin: "0 0 12px" }}>
+              <p
+                style={{
+                  fontSize: 14,
+                  lineHeight: 1.5,
+                  color: "#dce8f4",
+                  margin: "0 0 12px",
+                }}
+              >
                 {description}
               </p>
             )}
 
-            <div style={{ fontSize: 13, color: "#a4bed4", display: "flex", flexWrap: "wrap", gap: 14 }}>
+            <div
+              style={{
+                fontSize: 13,
+                color: "#a4bed4",
+                display: "flex",
+                flexWrap: "wrap",
+                gap: 14,
+              }}
+            >
               {metadata.developers && metadata.developers.length > 0 && (
                 <span>Developer: {metadata.developers.join(", ")}</span>
               )}
               {metadata.publishers && metadata.publishers.length > 0 && (
                 <span>Publisher: {metadata.publishers.join(", ")}</span>
               )}
-              {metadata.releaseDate && <span>Release: {metadata.releaseDate}</span>}
+              {metadata.releaseDate && (
+                <span>Release: {metadata.releaseDate}</span>
+              )}
               {genres.length > 0 && <span>Genres: {genres.join(", ")}</span>}
               {metadata.features && metadata.features.length > 0 && (
                 <span>Features: {metadata.features.join(", ")}</span>
@@ -437,7 +511,9 @@ export function GameDetailView({
         ) : (
           <div style={{ fontSize: 13, color: "#aec4d8" }}>
             {description ? (
-              <p style={{ margin: "0 0 10px", color: "#dce8f4" }}>{description}</p>
+              <p style={{ margin: "0 0 10px", color: "#dce8f4" }}>
+                {description}
+              </p>
             ) : null}
             {mapping?.matchSource === "ambiguous"
               ? "Multiple Steam titles looked similar, so automatic matching stayed safe. Use Change Steam Match to choose the right one."

@@ -66,6 +66,26 @@ class StorageAndMetadataTests(unittest.TestCase):
         self.assertIsNone(self.storage.get_metadata(499450))
         self.assertEqual(self.storage.get_mapping(key)["steamAppId"], 499450)
 
+    def test_scans_cannot_transfer_ownership_to_replacement_shortcuts(self):
+        plugin = Plugin()
+        plugin._storage = self.storage
+        key = "gog:123"
+        self.storage.save_manual_match(key, 420, "My release")
+        self.storage.record_shortcut_id(key, 101, True)
+        for invalid in [True, -1, 2**32, "102"]:
+            self.assertEqual(asyncio.run(plugin.sync_shortcut_mappings({key: invalid})), 0)
+        asyncio.run(plugin.sync_shortcut_mappings({key: 101}))
+        self.assertTrue(self.storage.get_mapping(key)["managedByPlugin"])
+        asyncio.run(plugin.sync_shortcut_mappings({key: 102, "nile:123": 103}))
+        mapping = self.storage.get_mapping(key)
+        self.assertFalse(mapping["managedByPlugin"])
+        self.assertFalse(self.storage.get_mapping("nile:123")["managedByPlugin"])
+        self.assertEqual(mapping["shortcutId"], 102)
+        self.assertEqual(mapping["steamAppId"], 420)
+        self.assertEqual(mapping["matchSource"], "manual")
+        self.storage.record_shortcut_id(key, 104, True)
+        self.assertFalse(self.storage.record_shortcut_id(key, 105)["managedByPlugin"])
+
     def test_legacy_compat_upgrade_preserves_cached_metadata(self):
         plugin = Plugin()
         legacy = {"category": 2, "checks": [{"text": "Small text", "passed": False}]}
@@ -211,3 +231,6 @@ class StorageAndMetadataTests(unittest.TestCase):
             saved = asyncio.run(plugin.save_settings({"cardsPerRow": 5, "autoMatchOnView": False}))
             self.assertEqual(saved["cardsPerRow"], 5)
             self.assertFalse(saved["autoMatchOnView"])
+            self.assertNotIn("skipSteamOwned", saved)
+            asyncio.run(plugin.save_settings({"skipSteamOwned": False}))
+            self.assertNotIn("skipSteamOwned", asyncio.run(plugin.get_settings()))

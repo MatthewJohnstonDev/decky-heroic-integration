@@ -4,7 +4,10 @@
     "target": "ES2020",
     "jsx": "react-jsx",
     "moduleResolution": "node",
+    "rewriteRelativeImportExtensions": true,
     "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
     "skipLibCheck": true,
     "outDir": "dist"
   },

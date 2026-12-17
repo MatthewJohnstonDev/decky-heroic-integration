@@ -4,7 +4,9 @@ export type { Game };
 
 export type Details = {
   strShortcutExe: string;
-  strShortcutLaunchOptions: string;
+  strShortcutLaunchOptions?: string;
+  strLaunchOptions?: string;
+  unAppID?: number;
 };
 
 type Steam = {
@@ -20,8 +22,6 @@ type Steam = {
       options: string,
     ): Promise<number>;
     SetShortcutName(id: number, name: string): void;
-    SetShortcutExe?: (id: number, path: string) => void;
-    SetShortcutStartDir?: (id: number, dir: string) => void;
     SetShortcutLaunchOptions(id: number, options: string): void;
     RemoveShortcut?: (id: number) => void;
     SetCustomArtworkForApp?: (
@@ -32,7 +32,9 @@ type Steam = {
     ) => Promise<unknown> | unknown;
     RunGame(id: string, args: string, controller: number, source: number): void;
     ShowStore?: (appId: number) => void;
-    RegisterForAppOverviewChanges?: (callback: (data: ArrayBuffer) => void) => { unregister?: () => void } | void;
+    RegisterForAppOverviewChanges?: (
+      callback: (data: ArrayBuffer) => void,
+    ) => { unregister?: () => void } | void;
   };
   URL?: {
     ExecuteSteamURL?: (url: string) => void;
@@ -58,7 +60,9 @@ export function isShortcutAppEntry(a: {
   );
 }
 
-export function buildHeroicLaunchOptions(g: Pick<Game, "runner" | "id" | "installed">): string {
+export function buildHeroicLaunchOptions(
+  g: Pick<Game, "runner" | "id" | "installed">,
+): string {
   const guiFlag = g.installed ? "--no-gui " : "";
   return `run com.heroicgameslauncher.hgl ${guiFlag}"heroic://launch?appName=${g.id}&runner=${g.runner}"`;
 }
@@ -75,9 +79,36 @@ export function heroicKeyOf(g: Pick<Game, "key" | "runner" | "id">): string {
   return g.key || `${g.runner}:${g.id}`;
 }
 
-function inspect(apps: Steam["Apps"], id: number, timeoutMs = 2500) {
+// The current Steam properties editor uses strLaunchOptions. Older
+// callbacks also expose a shortcut-specific field. Never guess on conflict.
+function launchOptions(details: Details): string | undefined {
+  const { strLaunchOptions: current, strShortcutLaunchOptions: legacy } =
+    details;
+  if (current && legacy && current !== legacy) return undefined;
+  return current || (legacy ?? current);
+}
+
+function maybeHeroicExe(exe: string): boolean {
+  const cleaned = exe.replace(/"/g, "").trim();
+  return (
+    ["flatpak", "/usr/bin/flatpak"].includes(cleaned) ||
+    cleaned.toLowerCase().includes("heroic")
+  );
+}
+
+function validId(id: number) {
+  return Number.isInteger(id) && id > 0 && id <= 0xffffffff;
+}
+
+function inspect(
+  apps: Steam["Apps"],
+  id: number,
+  timeoutMs = 2500,
+  creating = false,
+) {
   let subscription: { unregister(): void } | undefined;
   let timeout: ReturnType<typeof setTimeout>;
+  let retry: ReturnType<typeof setTimeout> | undefined;
   return new Promise<Details>((resolve, reject) => {
     timeout = setTimeout(
       () =>
@@ -91,13 +122,20 @@ function inspect(apps: Steam["Apps"], id: number, timeoutMs = 2500) {
     subscription = apps.RegisterForAppDetails(id, (d) => {
       if (
         typeof d?.strShortcutExe === "string" &&
-        typeof d.strShortcutLaunchOptions === "string"
-      )
-        resolve(d);
+        (d.unAppID == null || d.unAppID === id) &&
+        (!maybeHeroicExe(d.strShortcutExe) ||
+          typeof launchOptions(d) === "string")
+      ) {
+        // Keep listening briefly for clients that update the same subscription.
+        if (creating && launchOptions(d) === "")
+          retry ??= setTimeout(() => resolve(d), 100);
+        else resolve(d);
+      }
     });
   }).finally(() => {
     clearTimeout(timeout);
-    subscription?.unregister();
+    clearTimeout(retry);
+    subscription?.unregister?.();
   });
 }
 
@@ -107,20 +145,21 @@ export function parseHeroicShortcut(
   if (
     !d ||
     typeof d.strShortcutExe !== "string" ||
-    typeof d.strShortcutLaunchOptions !== "string"
+    typeof launchOptions(d) !== "string"
   ) {
     return null;
   }
   const exe = d.strShortcutExe.replace(/"/g, "").trim();
-  const opts = d.strShortcutLaunchOptions;
+  const opts = launchOptions(d)!;
   if (
     !["flatpak", "/usr/bin/flatpak"].includes(exe) ||
     !/^run com\.heroicgameslauncher\.hgl\s/.test(opts)
   ) {
     return null;
   }
-  const raw = opts.match(/heroic:\/\/launch\?[^"\s]+/)?.[0];
-  if (!raw) return null;
+  const urls = opts.match(/heroic:\/\/launch\?[^"\s]+/g);
+  if (urls?.length !== 1) return null;
+  const raw = urls[0];
   try {
     const params = new URL(raw).searchParams;
     const id = params.get("appName");
@@ -128,6 +167,8 @@ export function parseHeroicShortcut(
     if (
       !id ||
       !runner ||
+      params.getAll("appName").length !== 1 ||
+      params.getAll("runner").length !== 1 ||
       !/^(legendary|gog|nile)$/.test(runner) ||
       !/^[\w.-]+$/.test(id)
     ) {
@@ -139,17 +180,20 @@ export function parseHeroicShortcut(
   }
 }
 
-export function isHeroicLauncherShortcut(d: Details | null | undefined): boolean {
+export function isHeroicLauncherShortcut(
+  d: Details | null | undefined,
+): boolean {
   if (
     !d ||
     typeof d.strShortcutExe !== "string" ||
-    typeof d.strShortcutLaunchOptions !== "string"
+    typeof launchOptions(d) !== "string"
   ) {
     return false;
   }
   const exe = d.strShortcutExe.replace(/"/g, "").trim();
-  const opts = d.strShortcutLaunchOptions.trim();
-  if (exe.toLowerCase().includes("heroic")) return !opts.includes("heroic://launch");
+  const opts = launchOptions(d)!.trim();
+  if (exe.toLowerCase().includes("heroic"))
+    return !opts.includes("heroic://launch");
   return (
     ["flatpak", "/usr/bin/flatpak"].includes(exe) &&
     /^run\b/.test(opts) &&
@@ -163,40 +207,91 @@ function matches(d: Details, g: Game) {
   return parsed !== null && parsed.id === g.id && parsed.runner === g.runner;
 }
 
+export function shortcutGameId(host: Host, id: number): string {
+  const overview = host.appStore.GetAppOverviewByAppID(id) as {
+    GetGameID?: () => string;
+  } | null;
+  const gameId = overview?.GetGameID?.();
+  return gameId && gameId !== "0" ? gameId : String(id);
+}
+
+export async function verifiedShortcutOptions(
+  host: Host,
+  id: number,
+  game: Game,
+) {
+  if (!validId(id) || !host.appStore.GetAppOverviewByAppID(id))
+    throw Error("Steam shortcut unavailable. Refresh the library.");
+  const details = await inspect(host.SteamClient.Apps, id);
+  if (!matches(details, game))
+    throw Error("Steam shortcut changed. Sync the library again.");
+  return launchOptions(details)!;
+}
+
+export type ShortcutScan = {
+  games: Record<string, number>;
+  heroicAppId: number | null;
+  complete: boolean;
+  duplicates: Set<string>;
+  knownIds: Set<number>;
+};
+
+export function emptyScan(): ShortcutScan {
+  return {
+    games: {},
+    heroicAppId: null,
+    complete: false,
+    duplicates: new Set(),
+    knownIds: new Set(),
+  };
+}
+
 export async function scanHeroicShortcuts(
   host: Host,
-): Promise<{ games: Record<string, number>; heroicAppId: number | null }> {
-  const games: Record<string, number> = {};
-  let heroicAppId: number | null = null;
+  signal?: AbortSignal,
+): Promise<ShortcutScan> {
+  const scan = emptyScan();
   const apps = host?.SteamClient?.Apps;
-  const store = host?.appStore;
-  if (!apps?.RegisterForAppDetails || !Array.isArray(store?.allApps)) {
-    return { games, heroicAppId };
-  }
-  const shortcuts = store.allApps.filter(isShortcutAppEntry);
+  const all = host?.appStore?.allApps;
+  if (!apps?.RegisterForAppDetails || !Array.isArray(all) || !all.length)
+    return scan;
+  scan.complete = true;
+  scan.knownIds = new Set(all.map((app) => app.appid));
+  const shortcuts = all.filter(isShortcutAppEntry);
   for (let i = 0; i < shortcuts.length; i += 16) {
+    signal?.throwIfAborted();
     const batch = shortcuts.slice(i, i + 16);
     const details = await Promise.all(
       batch.map((a) => inspect(apps, a.appid, 1200).catch(() => null)),
     );
-    for (let j = 0; j < batch.length; j++) {
-      const d = details[j];
-      if (!d) continue;
-      const parsed = parseHeroicShortcut(d);
+    for (const [index, detail] of details.entries()) {
+      const id = batch[index].appid;
+      if (!detail || !validId(id)) {
+        scan.complete = false;
+        continue;
+      }
+      const parsed = parseHeroicShortcut(detail);
       if (parsed) {
-        games[parsed.key] = batch[j].appid;
-      } else if (heroicAppId === null && isHeroicLauncherShortcut(d)) {
-        heroicAppId = batch[j].appid;
+        const key = parsed.key;
+        if (scan.games[key] && scan.games[key] !== id) {
+          scan.duplicates.add(key);
+          delete scan.games[key];
+        } else if (!scan.duplicates.has(key)) {
+          scan.games[key] = id;
+        }
+      } else if (!scan.heroicAppId && isHeroicLauncherShortcut(detail)) {
+        scan.heroicAppId = id;
       }
     }
   }
-  return { games, heroicAppId };
+  return scan;
 }
 
 export async function applyShortcutArtwork(
   host: Host,
   shortcutId: number,
   artwork: ArtworkBundle,
+  signal?: AbortSignal,
 ): Promise<{ supported: boolean; applied: string[] }> {
   const fn = host?.SteamClient?.Apps?.SetCustomArtworkForApp;
   if (typeof fn !== "function") {
@@ -211,10 +306,18 @@ export async function applyShortcutArtwork(
     ["header", 3],
   ];
   for (const [slot, assetType] of targets) {
+    signal?.throwIfAborted();
     const asset = artwork[slot];
-    if (!asset?.base64 || (asset.ext !== "jpg" && asset.ext !== "png")) continue;
+    if (!asset?.base64 || (asset.ext !== "jpg" && asset.ext !== "png"))
+      continue;
     try {
-      await fn.call(host.SteamClient.Apps, shortcutId, asset.base64, asset.ext, assetType);
+      await fn.call(
+        host.SteamClient.Apps,
+        shortcutId,
+        asset.base64,
+        asset.ext,
+        assetType,
+      );
       applied.push(slot);
     } catch {
       // Fail closed per artwork slot so partial success or Steam API changes stay safe
@@ -223,166 +326,201 @@ export async function applyShortcutArtwork(
   return { supported: true, applied };
 }
 
-export async function ensureHeroicShortcut(
+export type ShortcutResult = { shortcutId: number; created: boolean };
+
+export async function syncManagedOptions(
   host: Host,
-  g: Game,
-  existingShortcutId?: number | null,
-  options: { allowUninstalled?: boolean; updateLaunchOptions?: boolean } = {},
-): Promise<{ shortcutId: number; created: boolean }> {
-  if (!/^(legendary|gog|nile)$/.test(g.runner) || !/^[\w.-]+$/.test(g.id)) {
-    throw Error("Invalid Heroic game identifier.");
-  }
-  if (!g.installed && !options.allowUninstalled) {
-    throw Error("Game is not installed.");
-  }
-  const apps = host.SteamClient?.Apps;
-  const store = host.appStore;
-  if (!apps?.AddShortcut || !apps.SetShortcutName || !apps.SetShortcutLaunchOptions || !store) {
-    throw Error("Steam shortcut API unavailable on this client.");
-  }
-
-  const desiredOpts = buildHeroicLaunchOptions(g);
+  game: Game,
+  id: number,
+  ownsShortcut: () => boolean,
+): Promise<void> {
+  if (!ownsShortcut()) return;
+  const current = await verifiedShortcutOptions(host, id, game);
+  // Only change the exact command we generated for the opposite install state.
   if (
-    typeof existingShortcutId === "number" &&
-    existingShortcutId > 0 &&
-    store.GetAppOverviewByAppID(existingShortcutId)
+    current ===
+      buildHeroicLaunchOptions({ ...game, installed: !game.installed }) &&
+    ownsShortcut()
   ) {
-    if (options.updateLaunchOptions) {
-      try {
-        apps.SetShortcutExe?.(existingShortcutId, "/usr/bin/flatpak");
-        apps.SetShortcutStartDir?.(existingShortcutId, "/usr/bin");
-        apps.SetShortcutLaunchOptions(existingShortcutId, desiredOpts);
-      } catch {
-        // Non-fatal
-      }
-    }
-    return { shortcutId: existingShortcutId, created: false };
+    host.SteamClient.Apps.SetShortcutLaunchOptions(
+      id,
+      buildHeroicLaunchOptions(game),
+    );
   }
-
-  const id = await apps.AddShortcut(
-    g.title,
-    "/usr/bin/flatpak",
-    "/usr/bin",
-    desiredOpts,
-  );
-  if (!Number.isInteger(id) || id <= 0) {
-    throw Error(`Steam declined shortcut creation for ${g.title}.`);
-  }
-  apps.SetShortcutName(id, g.title);
-  apps.SetShortcutLaunchOptions(id, desiredOpts);
-
-  for (let i = 0; i < 20; i++) {
-    if (store.GetAppOverviewByAppID(id)) {
-      return { shortcutId: id, created: true };
-    }
-    await new Promise((r) => setTimeout(r, 75));
-  }
-  return { shortcutId: id, created: true };
 }
 
-export function removeSteamShortcut(host: Host, shortcutId: number): boolean {
-  const fn = host?.SteamClient?.Apps?.RemoveShortcut;
-  if (typeof fn !== "function" || !Number.isInteger(shortcutId) || shortcutId <= 0) {
+export async function removeManagedShortcut(
+  host: Host,
+  game: Game,
+  id: number,
+  ownsShortcut: () => boolean,
+): Promise<boolean> {
+  const apps = host.SteamClient?.Apps;
+  if (!apps?.RemoveShortcut || !ownsShortcut()) return false;
+  const current = await verifiedShortcutOptions(host, id, game);
+  if (
+    !ownsShortcut() ||
+    ![true, false].some(
+      (installed) =>
+        current === buildHeroicLaunchOptions({ ...game, installed }),
+    )
+  )
     return false;
+  await apps.RemoveShortcut(id);
+  return true;
+}
+
+// Single entry point for lookup/creation in Quick Access, Details and bulk sync.
+// A partial scan can confirm an existing shortcut, never that one is absent.
+const pending = new Set<string>();
+
+function inventoryChanged(host: Host, scan: ShortcutScan) {
+  const all = host.appStore?.allApps;
+  return (
+    !Array.isArray(all) ||
+    !all.length ||
+    all.some((app) => !scan.knownIds.has(app.appid))
+  );
+}
+
+export async function resolveShortcut(
+  host: Host,
+  game: Game,
+  options: {
+    create: boolean;
+    allowUninstalled?: boolean;
+    scan?: ShortcutScan;
+    canCreate?: (scan: ShortcutScan) => boolean;
+    signal?: AbortSignal;
+  },
+): Promise<ShortcutResult | null> {
+  const key = heroicKeyOf(game);
+  if (
+    !/^(legendary|gog|nile)$/.test(game.runner) ||
+    !/^[\w.-]{1,200}$/.test(game.id) ||
+    key !== `${game.runner}:${game.id}` ||
+    (!game.installed && !options.allowUninstalled)
+  ) {
+    throw Error("Game unavailable. Refresh the library.");
   }
+  if (pending.has(key)) throw Error("Another shortcut check is running.");
+  pending.add(key);
   try {
-    fn.call(host.SteamClient.Apps, shortcutId);
-    return true;
-  } catch {
-    return false;
+    const scan =
+      options.scan ?? (await scanHeroicShortcuts(host, options.signal));
+    options.signal?.throwIfAborted();
+    // A bulk scan can be minutes old. Reuse it for our own additions, but
+    // inspect new IDs from Steam or another tool before claiming a game.
+    if (options.create && scan.complete && inventoryChanged(host, scan)) {
+      Object.assign(scan, await scanHeroicShortcuts(host, options.signal));
+      options.signal?.throwIfAborted();
+      if (scan.complete && inventoryChanged(host, scan)) scan.complete = false;
+    }
+    if (scan.duplicates.has(key))
+      throw Error(
+        "Multiple shortcuts match this game. Check Steam before syncing.",
+      );
+    const id = scan.games[key];
+    if (id) {
+      await verifiedShortcutOptions(host, id, game);
+      return { shortcutId: id, created: false };
+    }
+    if (!scan.complete)
+      throw Error(
+        "Steam shortcut scan incomplete. Refresh before adding games.",
+      );
+    // Evaluate bulk exclusions after any rescan, immediately before creation.
+    if (!options.create || options.canCreate?.(scan) === false) return null;
+    const apps = host.SteamClient.Apps;
+    if (
+      !apps.AddShortcut ||
+      !apps.SetShortcutName ||
+      !apps.SetShortcutLaunchOptions ||
+      !host.appStore.GetAppOverviewByAppID
+    )
+      throw Error("Steam cannot create shortcuts on this client.");
+    const opts = buildHeroicLaunchOptions(game);
+    const createdId = await apps.AddShortcut(
+      game.title,
+      "/usr/bin/flatpak",
+      "/usr/bin",
+      opts,
+    );
+    if (!validId(createdId)) throw Error("Steam declined the shortcut.");
+    if (scan.knownIds.has(createdId))
+      throw Error(
+        "Steam returned an existing shortcut. Check it before retrying.",
+      );
+    scan.knownIds.add(createdId);
+    options.signal?.throwIfAborted();
+    apps.SetShortcutName(createdId, game.title);
+    apps.SetShortcutLaunchOptions(createdId, opts);
+    const deadline = Date.now() + 3000;
+    for (let i = 0; i < 30 && Date.now() < deadline; i++) {
+      options.signal?.throwIfAborted();
+      if (
+        host.appStore.GetAppOverviewByAppID(createdId) &&
+        host.appStore.allApps.some(
+          (a) => a.appid === createdId && isShortcutAppEntry(a),
+        )
+      ) {
+        // Steam can publish the overview before its launch options. Only an
+        // empty value is provisional. Never claim a conflicting shortcut.
+        const details = await inspect(
+          apps,
+          createdId,
+          deadline - Date.now(),
+          true,
+        );
+        options.signal?.throwIfAborted();
+        if (launchOptions(details) === "") continue;
+        if (!matches(details, game) || launchOptions(details) !== opts)
+          throw Error("Steam shortcut changed. Sync the library again.");
+        scan.games[key] = createdId;
+        return { shortcutId: createdId, created: true };
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    throw Error("Check the new shortcut in Steam before retrying.");
+  } finally {
+    pending.delete(key);
   }
 }
 
 export async function openHeroicLauncher(
   host: Host,
   heroicAppId?: number | null,
+  signal?: AbortSignal,
 ): Promise<{ launched: boolean; message: string }> {
   const apps = host?.SteamClient?.Apps;
   if (!apps?.RunGame) {
     return {
       launched: false,
-      message: "Steam launch API unavailable. Open Heroic Games Launcher directly.",
+      message:
+        "Steam launch API unavailable. Open Heroic Games Launcher directly.",
     };
   }
   let targetId = heroicAppId ?? null;
+  if (targetId && !host.appStore?.GetAppOverviewByAppID?.(targetId)) {
+    targetId = null;
+  }
   if (!targetId) {
-    const scan = await scanHeroicShortcuts(host);
+    const scan = await scanHeroicShortcuts(host, signal);
     targetId = scan.heroicAppId;
   }
   if (targetId) {
-    apps.RunGame(String(targetId), "", -1, 200);
-    return { launched: true, message: "Opened Heroic Games Launcher via Steam." };
+    if (!isHeroicLauncherShortcut(await inspect(apps, targetId)))
+      throw Error("Heroic launcher shortcut changed. Refresh your library.");
+    signal?.throwIfAborted();
+    await apps.RunGame(shortcutGameId(host, targetId), "", -1, 200);
+    return {
+      launched: true,
+      message: "Opened Heroic Games Launcher via Steam.",
+    };
   }
   return {
     launched: false,
     message:
       "Add Heroic Games Launcher as a non-Steam app or open it in Desktop Mode to install/manage games.",
   };
-}
-
-let pending = false;
-export async function prepare(host: Host, g: Game, create: boolean) {
-  if (pending) throw Error("Another shortcut check is running.");
-  pending = true;
-  try {
-    if (
-      !g.installed ||
-      !/^(legendary|gog|nile)$/.test(g.runner) ||
-      !/^[\w.-]+$/.test(g.id)
-    )
-      throw Error("Game unavailable. Refresh the library.");
-    const apps = host.SteamClient?.Apps,
-      store = host.appStore;
-    if (
-      !apps?.RegisterForAppDetails ||
-      !store?.allApps?.length ||
-      !store.GetAppOverviewByAppID
-    )
-      throw Error("Steam library unavailable. Open Heroic instead.");
-    const shortcuts = store.allApps.filter(isShortcutAppEntry);
-    for (let i = 0; i < shortcuts.length; i += 16) {
-      const batch = shortcuts.slice(i, i + 16);
-      const details = await Promise.all(
-        batch.map((a) => inspect(apps, a.appid)),
-      );
-      const found = batch.find((_, j) => matches(details[j], g));
-      if (found) return found.appid;
-    }
-    if (!create) return null;
-    if (
-      !apps.AddShortcut ||
-      !apps.SetShortcutName ||
-      !apps.SetShortcutLaunchOptions
-    )
-      throw Error("Steam cannot create shortcuts on this client.");
-    const opts =
-      'run com.heroicgameslauncher.hgl --no-gui "heroic://launch?appName=' +
-      g.id +
-      "&runner=" +
-      g.runner +
-      '"';
-    const id = await apps.AddShortcut(
-      g.title,
-      "/usr/bin/flatpak",
-      "/usr/bin",
-      opts,
-    );
-    if (!Number.isInteger(id) || id <= 0)
-      throw Error("Steam declined the shortcut.");
-    apps.SetShortcutName(id, g.title);
-    apps.SetShortcutLaunchOptions(id, opts);
-    for (let i = 0; i < 30; i++) {
-      if (
-        store.GetAppOverviewByAppID(id) &&
-        store.allApps.some((a) => a.appid === id && isShortcutAppEntry(a))
-      ) {
-        if (matches(await inspect(apps, id), g)) return id;
-        break;
-      }
-      await new Promise((r) => setTimeout(r, 100));
-    }
-    throw Error("Check the new shortcut in Steam before retrying.");
-  } finally {
-    pending = false;
-  }
 }

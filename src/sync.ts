@@ -1,17 +1,27 @@
+import { useSyncExternalStore } from "react";
+import { api } from "./api";
+import { indexSteamLibrary, type NativeSteamHost } from "./nativeSteam";
+import { compareCopies, indexHeroicCopies, releaseId } from "./releases";
 import {
-  api,
+  batchLibraryUpdates,
   getSession,
   refreshLibrarySession,
+  sessionSignal,
   updateMappingInSession,
-  updateShortcutInSession,
-} from "./api";
+} from "./session";
 import {
-  applyShortcutArtwork,
-  ensureHeroicShortcut,
+  linkShortcut,
+  managedGames,
+  ownsShortcut,
+  syncShortcutArt,
+  unlinkManagedGame,
+} from "./shortcuts";
+import {
   heroicKeyOf,
-  removeSteamShortcut,
-  scanHeroicShortcuts,
+  verifiedShortcutOptions,
   type Host,
+  type Game,
+  type ShortcutScan,
 } from "./steam";
 
 export type SyncProgress = {
@@ -19,6 +29,8 @@ export type SyncProgress = {
   total: number;
   created: number;
   reused: number;
+  skippedSteam: number;
+  skippedCopies: number;
   enriched: number;
   removed: number;
   failed: number;
@@ -26,210 +38,326 @@ export type SyncProgress = {
 };
 
 export type CancelToken = { cancelled: boolean };
+type ProgressHandler = (progress: SyncProgress) => void;
 
-export async function syncHeroicLibraryToSteam(
+export type ActiveSync = {
+  progress: SyncProgress;
+  cancel?: () => void;
+};
+
+let running: AbortSignal | undefined;
+let activeSync: ActiveSync | null = null;
+const syncListeners = new Set<() => void>();
+function subscribeSync(fn: () => void) {
+  syncListeners.add(fn);
+  return () => syncListeners.delete(fn);
+}
+function publishSync(next: ActiveSync | null) {
+  activeSync = next;
+  for (const fn of syncListeners) fn();
+}
+export function useSyncState() {
+  return useSyncExternalStore(subscribeSync, () => activeSync);
+}
+export function isSyncRunning() {
+  return running !== undefined && !running.aborted;
+}
+
+async function runBatch(
+  host: Host,
+  targets: () => Game[],
+  process: (
+    game: Game,
+    scan: ShortcutScan,
+    progress: SyncProgress,
+    signal: AbortSignal,
+  ) => Promise<void | "cancelled">,
+  onProgress?: ProgressHandler,
+  token?: CancelToken,
+): Promise<SyncProgress> {
+  const signal = sessionSignal();
+  if (running === signal) throw Error("A Steam sync is already running.");
+  running = signal;
+  let flush: (() => void) | undefined;
+  const cancel = token
+    ? () => {
+        token.cancelled = true;
+      }
+    : undefined;
+  const emit = (progress: SyncProgress) => {
+    const snap = { ...progress };
+    publishSync({ progress: snap, cancel });
+    onProgress?.(snap);
+  };
+  try {
+    const snapshot = await refreshLibrarySession(host);
+    signal.throwIfAborted();
+    if (!snapshot) throw Error("Could not refresh Heroic. Try again.");
+    if (!snapshot.scan.complete)
+      throw Error("Steam shortcut scan incomplete. Refresh before syncing.");
+    const games = targets();
+    flush = batchLibraryUpdates();
+    const progress: SyncProgress = {
+      done: 0,
+      total: games.length,
+      created: 0,
+      reused: 0,
+      skippedSteam: 0,
+      skippedCopies: 0,
+      enriched: 0,
+      removed: 0,
+      failed: 0,
+      currentTitle: "",
+    };
+    emit(progress);
+    for (const game of games) {
+      if (signal.aborted || token?.cancelled) break;
+      progress.currentTitle = game.title;
+      emit(progress);
+      try {
+        if (
+          (await process(game, snapshot.scan, progress, signal)) === "cancelled"
+        )
+          break;
+      } catch {
+        if (signal.aborted) break;
+        progress.failed++;
+      }
+      progress.done++;
+      if (!signal.aborted) emit(progress);
+    }
+    return progress;
+  } finally {
+    if (running === signal) {
+      running = undefined;
+      publishSync(null);
+    }
+    flush?.();
+  }
+}
+
+export function syncHeroicLibraryToSteam(
   host: Host,
   mode: "installed" | "all",
-  onProgress?: (p: SyncProgress) => void,
-  token: CancelToken = { cancelled: false },
-): Promise<SyncProgress> {
-  const snap = await refreshLibrarySession(host, {
-    scanShortcuts: true,
-    loadSettings: true,
-  });
-  const currentSession = getSession();
-  const games = snap?.games ?? currentSession.games;
-  const targets = mode === "installed" ? games.filter((g) => g.installed) : games;
-
-  const scanned = await scanHeroicShortcuts(host);
-  const existingByKey = { ...scanned.games };
-  const autoArt = currentSession.settings.autoApplyArtwork;
-  const autoMatch = currentSession.settings.autoMatchOnView;
-
-  const progress: SyncProgress = {
-    done: 0,
-    total: targets.length,
-    created: 0,
-    reused: 0,
-    enriched: 0,
-    removed: 0,
-    failed: 0,
-    currentTitle: "",
-  };
-  onProgress?.({ ...progress });
-
-  for (const g of targets) {
-    if (token.cancelled) break;
-    const key = heroicKeyOf(g);
-    progress.currentTitle = g.title;
-    onProgress?.({ ...progress });
-
-    try {
-      const existingId = existingByKey[key] ?? null;
-      const existingMapping = getSession().mappings[key];
-      const { shortcutId, created } = await ensureHeroicShortcut(
-        host,
-        g,
-        existingId,
-        {
-          allowUninstalled: mode === "all",
-          // Only rewrite launch options automatically on plugin-managed shortcuts
-          updateLaunchOptions: Boolean(existingMapping?.managedByPlugin),
-        },
-      );
-      existingByKey[key] = shortcutId;
-      if (created) {
-        progress.created++;
-      } else {
-        progress.reused++;
-      }
-
-      const managedFlag = created ? true : existingMapping?.managedByPlugin ?? false;
-      updateShortcutInSession(key, shortcutId, managedFlag);
-      await api.recordShortcutMapping(key, shortcutId, managedFlag).catch(() => {});
-
-      // Match Steam metadata first so newly created shortcuts immediately receive
-      // crisp Steam vertical grid/hero/logo/header art + Deck/Reviews/Metacritic metadata!
+  onProgress?: ProgressHandler,
+  token?: CancelToken,
+) {
+  let indexedIds: Set<number> | undefined;
+  let steam: ReturnType<typeof indexSteamLibrary>;
+  let copies: ReturnType<typeof indexHeroicCopies>;
+  function inventory(scan: ShortcutScan) {
+    // An external addition replaces knownIds during resolveShortcut's rescan.
+    if (indexedIds !== scan.knownIds) {
+      const { games, mappings } = getSession();
+      steam = indexSteamLibrary(host);
+      copies = indexHeroicCopies(games, mappings, scan);
+      indexedIds = scan.knownIds;
+    }
+  }
+  return runBatch(
+    host,
+    () => {
+      const { games, capabilities, liveShortcuts } = getSession();
+      if (capabilities?.installMode !== "flatpak")
+        throw Error("Creating Steam shortcuts requires Heroic Flatpak.");
+      // Resolve missing catalogue IDs on live shortcuts before adding new games.
+      return games
+        .filter((g) => mode === "all" || g.installed)
+        .sort(
+          (a, b) =>
+            Number(!!liveShortcuts[heroicKeyOf(b)]) -
+              Number(!!liveShortcuts[heroicKeyOf(a)]) || compareCopies(a, b),
+        );
+    },
+    async (game, scan, progress, signal) => {
+      const key = heroicKeyOf(game);
+      const { settings, mappings } = getSession();
+      // Resolve the catalogue identity before creating anything, even on the
+      // first sync. An explicit Heroic shortcut always remains a separate copy.
       if (
-        autoMatch &&
-        (!existingMapping || existingMapping.matchSource === "unresolved")
+        settings.autoMatchOnView &&
+        (!mappings[key] || mappings[key].matchSource === "unresolved")
       ) {
         try {
-          const matched = await api.matchGame(key, false);
-          if (matched.mapping) {
-            updateMappingInSession(matched.mapping, matched.metadata);
-            if (matched.mapping.steamAppId) progress.enriched++;
+          const { mapping, metadata } = await api.matchGame(key, false);
+          if (!signal.aborted && mapping) {
+            updateMappingInSession(mapping, metadata);
+            if (mapping.steamAppId) progress.enriched++;
           }
         } catch {
-          // Best-effort matching
+          // Matching is optional, and Heroic artwork may still be available.
         }
       }
-
-      if (created && autoArt) {
-        try {
-          const art = await api.getArtworkData(key);
-          await applyShortcutArtwork(host, shortcutId, art);
-        } catch {
-          // Artwork is best-effort and never aborts library sync
+      signal.throwIfAborted();
+      if (token?.cancelled) return "cancelled" as const;
+      // The batch and catalogue lookup may predate a completed install.
+      const live = getSession().gamesByKey.get(key);
+      if (!live || (mode === "installed" && !live.installed)) return;
+      const result = await linkShortcut(host, live, true, scan, (current) => {
+        inventory(current);
+        const mapping = getSession().mappings[key];
+        if (steam.includes(live, mapping)) {
+          progress.skippedSteam++;
+          copies.record(live, mapping);
+          return false;
         }
+        if (copies.includes(live, mapping)) {
+          progress.skippedCopies++;
+          return false;
+        }
+        // Reserve the release before Steam writes anything. A lost response
+        // must not trigger a second addition through another storefront.
+        copies.record(live, mapping);
+        return true;
+      });
+      if (!result) return;
+      if (result.created) progress.created++;
+      else progress.reused++;
+      if (!signal.aborted && result.created && settings.autoApplyArtwork) {
+        await syncShortcutArt(host, live, result.shortcutId).catch(() => {});
       }
-    } catch {
-      progress.failed++;
-    } finally {
-      progress.done++;
-      onProgress?.({ ...progress });
-    }
-  }
-
-  return progress;
+    },
+    onProgress,
+    token,
+  );
 }
 
-/**
- * Match Steam metadata and sync all 4 Steam artwork slots (Capsule, Hero, Logo, Header)
- * for every currently synced Heroic shortcut so native Steam cards & game pages look complete.
- */
-export async function enrichSyncedHeroicGames(
+export function enrichSyncedHeroicGames(
   host: Host,
-  onProgress?: (p: SyncProgress) => void,
-  token: CancelToken = { cancelled: false },
-): Promise<SyncProgress> {
-  await refreshLibrarySession(host, { scanShortcuts: true, loadSettings: true });
-  const session = getSession();
-  const syncedGames = session.games.filter((g) => {
-    const k = heroicKeyOf(g);
-    return Boolean(session.liveShortcuts[k] ?? session.mappings[k]?.shortcutId);
-  });
-
-  const progress: SyncProgress = {
-    done: 0,
-    total: syncedGames.length,
-    created: 0,
-    reused: 0,
-    enriched: 0,
-    removed: 0,
-    failed: 0,
-    currentTitle: "",
-  };
-  onProgress?.({ ...progress });
-
-  for (const g of syncedGames) {
-    if (token.cancelled) break;
-    const key = heroicKeyOf(g);
-    const sid = getSession().liveShortcuts[key] ?? getSession().mappings[key]?.shortcutId;
-    progress.currentTitle = g.title;
-    onProgress?.({ ...progress });
-
-    if (!sid || sid <= 0) {
-      progress.done++;
-      onProgress?.({ ...progress });
-      continue;
-    }
-
-    try {
-      const metaRes = await api.getGameMetadata(key, false);
-      if (metaRes.mapping) {
-        updateMappingInSession(metaRes.mapping, metaRes.metadata);
-      }
-      const art = await api.getArtworkData(key);
-      const applied = await applyShortcutArtwork(host, sid, art);
-      if (applied.applied.length > 0 || metaRes.metadata) {
-        progress.enriched++;
-      }
-    } catch {
-      progress.failed++;
-    } finally {
-      progress.done++;
-      onProgress?.({ ...progress });
-    }
-  }
-
-  return progress;
+  onProgress?: ProgressHandler,
+  token?: CancelToken,
+) {
+  return runBatch(
+    host,
+    () => {
+      const { games, liveShortcuts } = getSession();
+      return games.filter((game) => liveShortcuts[heroicKeyOf(game)]);
+    },
+    async (game, scan, progress, signal) => {
+      const key = heroicKeyOf(game);
+      const { mapping, metadata } = await api.getGameMetadata(key, false);
+      signal.throwIfAborted();
+      if (mapping) updateMappingInSession(mapping, metadata);
+      if (token?.cancelled) return "cancelled" as const;
+      const art = await syncShortcutArt(host, game, scan.games[key]);
+      if (art.applied.length || metadata) progress.enriched++;
+    },
+    onProgress,
+    token,
+  );
 }
 
-export async function removeManagedHeroicShortcuts(
+export function removeManagedHeroicShortcuts(
   host: Host,
   scope: "uninstalled" | "all",
-  onProgress?: (p: SyncProgress) => void,
-): Promise<SyncProgress> {
+  onProgress?: ProgressHandler,
+) {
+  // Refresh can remove candidates, never expand beyond the scope shown on click.
+  const before = getSession();
+  const selected = new Set(managedGames(before, scope).map(heroicKeyOf));
+  return runBatch(
+    host,
+    () => {
+      const session = getSession();
+      return managedGames(session, scope).filter((game) => {
+        const key = heroicKeyOf(game);
+        return (
+          selected.has(key) &&
+          before.liveShortcuts[key] === session.liveShortcuts[key]
+        );
+      });
+    },
+    async (game, scan, progress) => {
+      if (
+        await unlinkManagedGame(
+          host,
+          game,
+          scan.games[heroicKeyOf(game)],
+          scope,
+        )
+      )
+        progress.removed++;
+      else progress.failed++;
+    },
+    onProgress,
+  );
+}
+
+export type DuplicateShortcut = {
+  game: Game;
+  id: number;
+  appId: number;
+  keep: Game | undefined;
+  keepId: number;
+};
+
+// Removal needs stronger evidence than skipping creation. Never offer cleanup
+// based on similar names, stale database IDs, or an ambiguous catalogue match.
+export function duplicateShortcuts(host: Host): DuplicateShortcut[] {
   const session = getSession();
-  const gameByKey = new Map(session.games.map((g) => [heroicKeyOf(g), g]));
-  const targets: { key: string; shortcutId: number; title: string }[] = [];
-
-  for (const [key, m] of Object.entries(session.mappings)) {
-    if (!m.managedByPlugin) continue;
-    const sid = session.liveShortcuts[key] ?? m.shortcutId;
-    if (!sid || sid <= 0) continue;
-    const g = gameByKey.get(key);
-    if (scope === "uninstalled" && g?.installed) continue;
-    targets.push({ key, shortcutId: sid, title: g?.title || key });
-  }
-
-  const progress: SyncProgress = {
-    done: 0,
-    total: targets.length,
-    created: 0,
-    reused: 0,
-    enriched: 0,
-    removed: 0,
-    failed: 0,
-    currentTitle: "",
+  const steam = indexSteamLibrary(host);
+  const kept = new Map<number, Game>();
+  const duplicates: DuplicateShortcut[] = [];
+  const { games, liveShortcuts, mappings } = session;
+  const managed = (game: Game) => {
+    const key = heroicKeyOf(game);
+    return ownsShortcut(session, key, liveShortcuts[key]);
   };
-  onProgress?.({ ...progress });
-
-  for (const item of targets) {
-    progress.currentTitle = item.title;
-    onProgress?.({ ...progress });
-    const ok = removeSteamShortcut(host, item.shortcutId);
-    if (ok) {
-      progress.removed++;
-      updateShortcutInSession(item.key, null, false);
-      await api.recordShortcutMapping(item.key, null, false).catch(() => {});
-    } else {
-      progress.failed++;
+  const linked = games
+    .filter((g) => liveShortcuts[heroicKeyOf(g)])
+    .sort(
+      (a, b) => Number(managed(a)) - Number(managed(b)) || compareCopies(a, b),
+    );
+  for (const game of linked) {
+    const key = heroicKeyOf(game);
+    const id = liveShortcuts[key];
+    const appId = releaseId(mappings[key]);
+    if (!appId) continue;
+    const keep = kept.get(appId);
+    if (!steam.ids.has(appId) && !keep) {
+      kept.set(appId, game);
+    } else if (managed(game)) {
+      duplicates.push({
+        game,
+        id,
+        appId,
+        keep,
+        keepId: keep ? liveShortcuts[heroicKeyOf(keep)] : appId,
+      });
     }
-    progress.done++;
-    onProgress?.({ ...progress });
   }
+  return duplicates;
+}
 
-  return progress;
+export async function removeDuplicateShortcut(
+  host: NativeSteamHost,
+  selected: DuplicateShortcut,
+) {
+  const key = heroicKeyOf(selected.game);
+  const result = await runBatch(
+    host,
+    () => {
+      const current = duplicateShortcuts(host).find(
+        (d) =>
+          d.id === selected.id &&
+          heroicKeyOf(d.game) === key &&
+          d.appId === selected.appId &&
+          d.keepId === selected.keepId &&
+          d.game.installed === selected.game.installed &&
+          (d.keep && heroicKeyOf(d.keep)) ===
+            (selected.keep && heroicKeyOf(selected.keep)),
+      );
+      return current ? [current.game] : [];
+    },
+    async (game, _, progress, signal) => {
+      if (selected.keep)
+        await verifiedShortcutOptions(host, selected.keepId, selected.keep);
+      signal.throwIfAborted();
+      if (host.SteamUIStore?.MainRunningAppID === selected.id)
+        throw Error("Game is running.");
+      if (await unlinkManagedGame(host, game, selected.id, "all"))
+        progress.removed++;
+    },
+  );
+  return result.removed === 1;
 }

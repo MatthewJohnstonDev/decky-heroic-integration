@@ -1,0 +1,642 @@
+import { useQuickAccessVisible } from "@decky/api";
+import {
+  hasNativeInstallHandoff,
+  returnToRunningApp,
+  runningAppId,
+} from "./nativeSteam";
+import { DownloadRow, showInstaller } from "./InstallDialog";
+import { api } from "./api";
+import {
+  ButtonItem,
+  Navigation,
+  PanelSection,
+  PanelSectionRow,
+  ToggleField,
+} from "@decky/ui";
+import { Component, type ReactNode, useEffect, useState } from "react";
+import {
+  refreshLibrarySession,
+  setPendingGameKey,
+  updateMappingInSession,
+  updateSettingsInSession,
+  useLibrarySession,
+} from "./session";
+import { Browser, defaults } from "./browser";
+import { heroicKeyOf, type Game, type Host } from "./steam";
+import { managedGames, performShortcutAction } from "./shortcuts";
+import {
+  duplicateShortcuts,
+  enrichSyncedHeroicGames,
+  isSyncRunning,
+  removeDuplicateShortcut,
+  removeManagedHeroicShortcuts,
+  syncHeroicLibraryToSteam,
+  useSyncState,
+  type CancelToken,
+  type DuplicateShortcut,
+} from "./sync";
+import { HEROIC_LIBRARY_ROUTE } from "./types";
+
+function Library({ host }: { host: Host }) {
+  const session = useLibrarySession();
+  const visible = useQuickAccessVisible?.() ?? true;
+  const [filters, update] = useState(defaults);
+  const [selected, select] = useState<Game>();
+  const game =
+    selected &&
+    session.games.find((g) => heroicKeyOf(g) === heroicKeyOf(selected));
+  const [busy, setBusy] = useState(!session.loaded && !isSyncRunning());
+  const [message, status] = useState("");
+  const [checked, check] = useState<number | null | undefined>();
+  const activeSync = useSyncState();
+  const syncProgress = activeSync?.progress ?? null;
+  const effectiveBusy = busy || Boolean(activeSync);
+  const [duplicates, setDuplicates] = useState<DuplicateShortcut[]>();
+  const [confirm, setConfirm] = useState<DuplicateShortcut>();
+
+  async function refresh() {
+    setBusy(true);
+    check(undefined);
+    status("");
+    const data = await refreshLibrarySession(host);
+    select(undefined);
+    update((current) => ({ ...current, page: 0 }));
+    if (!data) {
+      status("Could not load the Heroic library.");
+    } else if (!data.games.length) {
+      status(
+        "No games found. Open the Heroic Flatpak, refresh your library, then retry.",
+      );
+    }
+    setBusy(false);
+  }
+
+  useEffect(() => {
+    if (!isSyncRunning()) void refresh();
+  }, []);
+
+  async function action(mode: "find" | "create" | "play" | "page") {
+    if (!game) return;
+    setBusy(true);
+    status("");
+    try {
+      const id = await performShortcutAction(host, game, mode);
+      check(id);
+      if (!id && (mode === "play" || mode === "page"))
+        status("Shortcut missing. Check Steam before adding another.");
+      if (id && mode === "play") {
+        status("Launch requested through Steam.");
+      } else if (id && mode === "page") {
+        Navigation.Navigate("/library/app/" + id);
+        Navigation.CloseSideMenus();
+      }
+    } catch (e) {
+      check(undefined);
+      status(e instanceof Error ? e.message : "Steam action unavailable.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runSync(mode: "installed" | "all") {
+    if (activeSync) return;
+    const token: CancelToken = { cancelled: false };
+    setBusy(true);
+    status("");
+    try {
+      const res = await syncHeroicLibraryToSteam(host, mode, undefined, token);
+      status(
+        (token.cancelled ? "Sync cancelled: " : "Steam sync complete: ") +
+          `${res.created} added, ${res.reused} linked` +
+          (res.skippedSteam ? `, ${res.skippedSteam} already in Steam` : "") +
+          (res.skippedCopies
+            ? `, ${res.skippedCopies} duplicate Heroic ${res.skippedCopies === 1 ? "copy" : "copies"} skipped`
+            : "") +
+          (res.enriched ? `, ${res.enriched} matched` : "") +
+          (res.failed ? `, ${res.failed} failed` : "") +
+          ". Open Steam Library → All Games / Installed.",
+      );
+    } catch (e) {
+      status(e instanceof Error ? e.message : "Steam sync failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runEnrichSynced() {
+    if (activeSync) return;
+    const token: CancelToken = { cancelled: false };
+    setBusy(true);
+    status("");
+    try {
+      const res = await enrichSyncedHeroicGames(host, undefined, token);
+      status(
+        (token.cancelled
+          ? "Enrichment cancelled: "
+          : "Metadata & artwork synced: ") +
+          `${res.enriched}/${res.total} updated` +
+          (res.failed ? ` (${res.failed} failed)` : "") +
+          ".",
+      );
+    } catch (e) {
+      status(
+        e instanceof Error ? e.message : "Metadata & artwork sync failed.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runCleanup(scope: "uninstalled" | "all") {
+    if (activeSync) return;
+    setBusy(true);
+    status("");
+    try {
+      const res = await removeManagedHeroicShortcuts(host, scope);
+      status(
+        `Removed ${res.removed} plugin-managed shortcut${res.removed === 1 ? "" : "s"}. ${res.failed ? res.failed + " skipped or failed." : "Pre-existing shortcuts were left untouched."}`,
+      );
+    } catch (e) {
+      status(e instanceof Error ? e.message : "Cleanup failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function reviewDuplicates() {
+    setBusy(true);
+    status("");
+    try {
+      const snapshot = await refreshLibrarySession(host);
+      if (!snapshot?.scan.complete) {
+        status(
+          "Steam shortcut scan incomplete. Refresh before reviewing duplicates.",
+        );
+        return;
+      }
+      setDuplicates(duplicateShortcuts(host));
+    } catch {
+      status("Could not check duplicate shortcuts.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function removeDuplicate(item: DuplicateShortcut) {
+    setBusy(true);
+    try {
+      const removed = await removeDuplicateShortcut(host, item);
+      status(
+        removed
+          ? "Shortcut removed. Game files were kept."
+          : "Skipped. The shortcut changed, is running, or has custom launch options.",
+      );
+      setDuplicates(duplicateShortcuts(host));
+    } catch {
+      setDuplicates(undefined);
+      status("Could not confirm removal. Refresh the library.");
+    } finally {
+      setConfirm(undefined);
+      setBusy(false);
+    }
+  }
+
+  async function toggleNativeInjection(enabled: boolean) {
+    try {
+      await updateSettingsInSession({ injectIntoNativeLibrary: enabled });
+      status(
+        enabled
+          ? "Heroic games now appear inline in Steam All Games & Installed."
+          : "Inline Steam Library injection paused.",
+      );
+    } catch {
+      status("Could not save native injection setting.");
+    }
+  }
+
+  async function toggleSteamPlatform(enabled: boolean) {
+    try {
+      await updateSettingsInSession({ treatAsSteamPlatform: enabled });
+      status(
+        enabled
+          ? "Heroic games now report Platform: Steam with accurate installed state."
+          : "Heroic games restored to standard Non-Steam platform metadata.",
+      );
+    } catch {
+      status("Could not save platform metadata setting.");
+    }
+  }
+
+  async function matchSelectedInQam() {
+    if (!game) return;
+    setBusy(true);
+    status("Matching with Steam catalogue…");
+    try {
+      const key = heroicKeyOf(game);
+      const res = await api.matchGame(key, false);
+      if (res.mapping) {
+        updateMappingInSession(res.mapping, res.metadata);
+        if (res.mapping.steamAppId) {
+          const deck = res.metadata?.deckCompat?.label;
+          const pdb = res.metadata?.protonDb?.tier;
+          const extra = [
+            deck ? `Deck: ${deck}` : "",
+            pdb ? `ProtonDB: ${pdb}` : "",
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          status(
+            `Matched Steam #${res.mapping.steamAppId}` +
+              (extra ? ` (${extra})` : "."),
+          );
+        } else if (res.mapping.matchSource === "ambiguous") {
+          status("Multiple Steam matches found. Open Full Details to choose.");
+        } else {
+          status(
+            "No confident Steam match found. Open Full Details to search manually.",
+          );
+        }
+      } else if (res.offline) {
+        status(
+          res.error
+            ? `Steam match failed: ${res.error}`
+            : "Steam Store unreachable.",
+        );
+      }
+    } catch (e) {
+      status(e instanceof Error ? e.message : "Steam matching failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const button = (label: string, click: () => void, allowWhileBusy = false) => (
+    <PanelSectionRow>
+      <ButtonItem
+        layout="below"
+        disabled={allowWhileBusy ? false : effectiveBusy}
+        onClick={click}
+      >
+        {label}
+      </ButtonItem>
+    </PanelSectionRow>
+  );
+
+  function show(next?: Game) {
+    check(undefined);
+    status("");
+    select(next);
+  }
+
+  function openFullLibrary(preselect?: Game) {
+    setPendingGameKey(preselect ? heroicKeyOf(preselect) : null);
+    Navigation.Navigate(HEROIC_LIBRARY_ROUTE);
+    Navigation.CloseSideMenus();
+  }
+
+  const games = session.games;
+  const runningId = visible ? runningAppId(host) : undefined;
+  const runningGame =
+    runningId &&
+    games.find(
+      (g) => g.installed && session.liveShortcuts[heroicKeyOf(g)] === runningId,
+    );
+  const warnings = session.warnings;
+  const installedCount = games.filter((g) => g.installed).length;
+  const syncedCount = games.filter(
+    (g) => session.liveShortcuts[heroicKeyOf(g)],
+  ).length;
+  const managedCount = managedGames(session, "all").length;
+  const managedUninstalledCount = managedGames(session, "uninstalled").length;
+
+  if (duplicates) {
+    return (
+      <PanelSection title="Review Duplicate Shortcuts">
+        {confirm ? (
+          <>
+            <PanelSectionRow>
+              Remove the {confirm.game.store} shortcut for {confirm.game.title}?
+              The {confirm.keep?.store ?? "Steam"} copy and all game files will
+              stay.
+            </PanelSectionRow>
+            {button("Cancel", () => setConfirm(undefined))}
+            {button("Confirm removal", () => void removeDuplicate(confirm))}
+          </>
+        ) : (
+          <>
+            <PanelSectionRow>
+              {duplicates.length
+                ? "These plugin shortcuts share a Steam AppID with another copy. Review each before removing it."
+                : "No duplicate plugin shortcuts with matching Steam AppIDs."}
+            </PanelSectionRow>
+            <div aria-live="polite">{message}</div>
+            {duplicates.map((item) => (
+              <div key={item.id}>
+                <PanelSectionRow>
+                  {item.game.title} · {item.game.store}
+                  {item.game.installed ? " (installed)" : ""}
+                  <br />
+                  Keep {item.keep?.store ?? "Steam"} · Steam #{item.appId}
+                  {item.keep && item.keep.title !== item.game.title && (
+                    <div>{item.keep.title}</div>
+                  )}
+                </PanelSectionRow>
+                {button(`Remove ${item.game.store} shortcut`, () =>
+                  setConfirm(item),
+                )}
+              </div>
+            ))}
+            {button("Back to library", () => setDuplicates(undefined))}
+          </>
+        )}
+      </PanelSection>
+    );
+  }
+
+  return (
+    <PanelSection title="Heroic Integration">
+      {runningId &&
+        runningGame &&
+        button(
+          `Return to ${runningGame.title}`,
+          () => {
+            if (returnToRunningApp(host, runningId))
+              Navigation.CloseSideMenus();
+            else status("The active game changed. Check the Steam menu.");
+          },
+          true,
+        )}
+      <DownloadRow />
+      {!game && (
+        <>
+          <PanelSectionRow>
+            <div style={{ fontSize: 12, color: "#b7cddd", lineHeight: 1.45 }}>
+              {installedCount} installed · {syncedCount} in Steam Library ·{" "}
+              {games.length} total in Heroic
+            </div>
+          </PanelSectionRow>
+          <PanelSectionRow>
+            <ToggleField
+              label="Inject into Steam All Games & Installed"
+              description="Shows synced Heroic games directly inline with native Steam games."
+              checked={session.settings.injectIntoNativeLibrary}
+              disabled={effectiveBusy}
+              onChange={(v) => void toggleNativeInjection(v)}
+            />
+          </PanelSectionRow>
+          <PanelSectionRow>
+            <ToggleField
+              label="Set Platform Metadata to Steam"
+              description="Marks synced Heroic games as Steam platform with accurate Installed/Uninstalled state (works with TabMaster)."
+              checked={session.settings.treatAsSteamPlatform}
+              disabled={effectiveBusy || !session.settings.injectIntoNativeLibrary}
+              onChange={(v) => void toggleSteamPlatform(v)}
+            />
+          </PanelSectionRow>
+
+          <PanelSectionRow>
+            <ToggleField
+              label="Auto-apply Steam & Heroic artwork"
+              description="Syncs vertical grid, hero banner, logo, and header art to synced shortcuts."
+              checked={session.settings.autoApplyArtwork}
+              disabled={effectiveBusy}
+              onChange={(v) =>
+                void updateSettingsInSession({ autoApplyArtwork: v }).catch(
+                  () => status("Could not save artwork setting."),
+                )
+              }
+            />
+          </PanelSectionRow>
+
+          <PanelSectionRow>
+            <div style={{ fontSize: 12, color: "#b7cddd", lineHeight: 1.45 }}>
+              Bulk sync skips games in your Steam library, including Steam
+              Families, and adds one Heroic copy per game. You can add other
+              copies from game details.
+            </div>
+          </PanelSectionRow>
+
+          {syncProgress ? (
+            <>
+              <PanelSectionRow>
+                <div style={{ fontSize: 12, color: "#9ee2b5" }}>
+                  Processing {syncProgress.done}/{syncProgress.total}
+                  {syncProgress.currentTitle
+                    ? ` — ${syncProgress.currentTitle}`
+                    : ""}
+                </div>
+              </PanelSectionRow>
+              {activeSync?.cancel &&
+                button("Cancel Sync", () => activeSync.cancel?.(), true)}
+            </>
+          ) : (
+            <>
+              {button(
+                `Sync Installed to Steam (${installedCount})`,
+                () => void runSync("installed"),
+              )}
+              {button(
+                `Sync All Heroic Games (${games.length})`,
+                () => void runSync("all"),
+              )}
+              {syncedCount > 0 &&
+                button(
+                  `Sync Metadata & Artwork (${syncedCount})`,
+                  () => void runEnrichSynced(),
+                )}
+              {managedCount > 0 &&
+                button(
+                  "Review Duplicate Shortcuts",
+                  () => void reviewDuplicates(),
+                )}
+              {managedUninstalledCount > 0 &&
+                button(
+                  `Remove Uninstalled Synced (${managedUninstalledCount})`,
+                  () => void runCleanup("uninstalled"),
+                )}
+              {managedCount > 0 &&
+                button(
+                  `Remove All Plugin-Synced (${managedCount})`,
+                  () => void runCleanup("all"),
+                )}
+            </>
+          )}
+
+          {button(
+            games.length
+              ? `Open Heroic Library (${installedCount}/${games.length})`
+              : "Open Heroic Library",
+            () => openFullLibrary(),
+          )}
+        </>
+      )}
+      {!game && games.length > 0 && (
+        <Browser
+          games={games}
+          filters={filters}
+          update={update}
+          open={show}
+          busy={effectiveBusy}
+        />
+      )}
+      {game && (
+        <>
+          <PanelSectionRow>
+            <div
+              style={{
+                background: "#192735",
+                padding: 14,
+                borderLeft: "3px solid #65d6ca",
+                overflowWrap: "anywhere",
+              }}
+            >
+              <small>{game.store}</small>
+              <div style={{ fontSize: 19, fontWeight: 600, margin: "6px 0" }}>
+                {game.title}
+              </div>
+              <div>{game.installed ? "Installed" : "Not installed"}</div>
+              {(() => {
+                const m = session.mappings[heroicKeyOf(game)];
+                if (!m || m.matchSource === "unresolved") {
+                  return (
+                    <small style={{ display: "block", color: "#9eb8cf" }}>
+                      Steam metadata: Not matched yet
+                    </small>
+                  );
+                }
+                if (m.steamAppId) {
+                  const sum = session.metadataSummaries[String(m.steamAppId)];
+                  const badges = [
+                    `Steam #${m.steamAppId}`,
+                    sum?.deckCompat?.label
+                      ? `Deck ${sum.deckCompat.label}`
+                      : "",
+                    sum?.protonDb?.tier ? `ProtonDB ${sum.protonDb.tier}` : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" · ");
+                  return (
+                    <small style={{ display: "block", color: "#9ee2b5" }}>
+                      {badges}
+                    </small>
+                  );
+                }
+                return (
+                  <small style={{ display: "block", color: "#ffd28a" }}>
+                    Steam metadata:{" "}
+                    {m.matchSource === "ambiguous"
+                      ? "Needs manual pick"
+                      : "Unmatched"}
+                  </small>
+                );
+              })()}
+              <small>
+                Cached {new Date(game.modified * 1000).toLocaleDateString()}
+              </small>
+            </div>
+          </PanelSectionRow>
+          {game.installed ? (
+            checked === undefined ? (
+              button("Find Steam shortcut", () => action("find"))
+            ) : checked === null ? (
+              button("Add non-Steam shortcut", () => action("create"))
+            ) : (
+              <>
+                {button("Play through Heroic", () => action("play"))}
+                {button("Open Steam game page", () => action("page"))}
+              </>
+            )
+          ) : (
+            <>
+              {button("Install", () => showInstaller({ host, game }))}
+              {session.liveShortcuts[heroicKeyOf(game)] &&
+                button("Open Steam game page", () => {
+                  Navigation.Navigate(
+                    "/library/app/" + session.liveShortcuts[heroicKeyOf(game)],
+                  );
+                  Navigation.CloseSideMenus();
+                })}
+            </>
+          )}
+          {button("Match Steam metadata", () => void matchSelectedInQam())}
+          {button("Open Details & Steam Match", () => openFullLibrary(game))}
+          {button("Back to library", () => show())}
+        </>
+      )}
+      <div aria-live="polite">
+        {message || (effectiveBusy ? "Checking library…" : "")}
+      </div>
+      {session.settings.injectIntoNativeLibrary &&
+        !hasNativeInstallHandoff() && (
+          <p>
+            Steam’s install action is unavailable. Select a game here to install
+            it.
+          </p>
+        )}
+      {warnings.map((w) => (
+        <p key={w}>{w}</p>
+      ))}
+      {button("Refresh local cache", refresh)}
+    </PanelSection>
+  );
+}
+
+class QamErrorBoundary extends Component<
+  { children: ReactNode },
+  { error: string | null }
+> {
+  constructor(props: { children: ReactNode }) {
+    super(props);
+    this.state = { error: null };
+  }
+  static getDerivedStateFromError(error: unknown) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+  componentDidCatch(error: unknown, info: { componentStack?: string }) {
+    const msg =
+      error instanceof Error
+        ? `${error.message} ${error.stack || ""}`
+        : String(error);
+    void api
+      .logDiagnostic(
+        `QAM render error: ${msg.slice(0, 400)} ${(info?.componentStack || "").slice(0, 300)}`,
+      )
+      .catch(() => {});
+  }
+  render() {
+    if (this.state.error) {
+      return (
+        <PanelSection title="Heroic Integration">
+          <PanelSectionRow>
+            <div
+              style={{
+                fontSize: 12,
+                color: "#ffb4b4",
+                overflowWrap: "anywhere",
+              }}
+            >
+              Panel error: {this.state.error}
+            </div>
+          </PanelSectionRow>
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              onClick={() => this.setState({ error: null })}
+            >
+              Retry
+            </ButtonItem>
+          </PanelSectionRow>
+        </PanelSection>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+export function QuickAccess({ host }: { host: Host }) {
+  return (
+    <QamErrorBoundary>
+      <Library host={host} />
+    </QamErrorBoundary>
+  );
+}

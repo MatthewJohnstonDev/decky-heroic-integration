@@ -7,7 +7,8 @@ import {
   TextField,
 } from "@decky/ui";
 import { useEffect, useState } from "react";
-import { api, updateMappingInSession } from "./api";
+import { api } from "./api";
+import { updateMappingInSession } from "./session";
 import { heroicKeyOf } from "./steam";
 import type { Game, IdentityMapping, MatchCandidate, SteamMetadata } from "./types";
 
@@ -96,8 +97,17 @@ export function MatchModal({
     }
   }
 
+  const cancel = () => {
+    if (!busy) closeModal?.();
+  };
+
   return (
-    <ModalRoot closeModal={closeModal} onCancel={closeModal}>
+    <ModalRoot
+      closeModal={cancel}
+      onCancel={cancel}
+      bCancelDisabled={busy}
+      bDisableBackgroundDismiss={busy}
+    >
       <DialogHeader>Steam Metadata Match — {game.title}</DialogHeader>
       <DialogBody>
         <div style={{ fontSize: 13, color: "#a9c4dc", marginBottom: 10 }}>
@@ -174,7 +184,7 @@ export function MatchModal({
           </DialogButton>
           <DialogButton
             disabled={busy}
-            onClick={() => closeModal?.()}
+            onClick={cancel}
             style={{ width: "auto" }}
           >
             Close
