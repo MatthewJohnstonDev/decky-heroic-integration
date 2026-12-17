@@ -5,6 +5,7 @@ import {
   runningAppId,
 } from "./nativeSteam";
 import { DownloadRow, showInstaller } from "./InstallDialog";
+import { showUninstaller } from "./UninstallDialog";
 import { api } from "./api";
 import {
   ButtonItem,
@@ -558,6 +559,8 @@ function Library({ host }: { host: Host }) {
                 })}
             </>
           )}
+          {game.installed &&
+            button("Uninstall", () => showUninstaller({ host, game }))}
           {button("Match Steam metadata", () => void matchSelectedInQam())}
           {button("Open Details & Steam Match", () => openFullLibrary(game))}
           {button("Back to library", () => show())}

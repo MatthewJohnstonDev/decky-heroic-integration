@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -79,14 +80,21 @@ class Runner:
         if not config.is_dir() or config.resolve() != config:
             raise InstallError("Sign in and refresh this store in Heroic first.")
 
+    def registered(self) -> str | None:
+        """The install folder in Heroic's live list, or None if it isn't listed."""
+        data, _ = _read_regular_json(self.root / INSTALLED_MANIFESTS[self.binary])
+        if self.binary == "nile":
+            return next((row.get("path") for row in data if row.get("id") == self.id), None)
+        return data.get(self.id, {}).get("install_path")
+
+    def check_removal(self, folder: Path, protected: list[Path]):
+        """Epic and Amazon delete only the files listed in their own manifests."""
+        Runner.check(self)
+
     def verify(self, folder: Path):
         # A successful command alone isn't sufficient: Nile can return 0
         # even when it couldn't locate the requested game.
-        data, _ = _read_regular_json(self.root / INSTALLED_MANIFESTS[self.binary])
-        if self.binary == "nile":
-            path = next((row.get("path") for row in data if row.get("id") == self.id), None)
-        else:
-            path = data.get(self.id, {}).get("install_path")
+        path = self.registered()
         if (not path or Path(path) != folder or not folder.is_dir() or folder.resolve() != folder
                 or not any(folder.iterdir())):
             raise InstallError("Could not confirm installation. Check or import the folder in Heroic.")
@@ -108,6 +116,9 @@ class Epic(Runner):
         return self.command("-y", "install", self.id, "--platform", "Windows", "--base-path", str(base),
                             "--game-folder", package.folder, "--skip-dlcs", "--skip-sdl")
 
+    def uninstall(self):
+        return self.command("-y", "uninstall", self.id)
+
 
 class Amazon(Runner):
     binary = "nile"
@@ -123,6 +134,9 @@ class Amazon(Runner):
 
     def install(self, package: Package, base: Path):
         return self.command("install", "--path", str(base / package.folder), self.id)
+
+    def uninstall(self):
+        return self.command("uninstall", self.id)
 
 
 class GOG(Runner):
@@ -224,6 +238,51 @@ class GOG(Runner):
         atomic_json(backup, current)
         atomic_json(self.index, {**current, "installed": [*current["installed"], entry]},
                     expected=current_stat)
+
+    def registered(self):
+        data, _ = _read_regular_json(self.index)
+        return next((row.get("install_path") for row in data["installed"] if row.get("appName") == self.id), None)
+
+    def check_removal(self, folder: Path, protected: list[Path]):
+        # GOGDL has no uninstall command. Heroic deletes the whole folder, so
+        # require proof that it holds this game and nothing else we know about.
+        super().check_removal(folder, protected)
+        if not self.id.isdigit():
+            raise InstallError("Unsupported GOG game ID.")
+        if folder.is_symlink() or folder.resolve() != folder or os.path.ismount(folder) or any(
+                path.is_relative_to(folder) for path in protected):
+            raise InstallError("This folder may contain other files. Use Heroic to uninstall this game.")
+        if folder.exists() and not (folder / f"goggame-{self.id}.info").is_file() and any(folder.iterdir()):
+            raise InstallError("Could not identify the GOG game folder. Use Heroic to uninstall this game.")
+
+    def remove(self, folder: Path, backup: Path):
+        """Delete the files first, so an interrupted removal stays listed and can be retried."""
+        info = folder / f"goggame-{self.id}.info"
+        if folder.exists():
+            for entry in list(folder.iterdir()):
+                if entry == info:
+                    continue  # Last, because it identifies the folder on a retry.
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
+            info.unlink(missing_ok=True)
+            folder.rmdir()
+        # A stale manifest would make GOGDL patch, and the next install register, missing files.
+        (self.data / "manifests" / self.id).unlink(missing_ok=True)
+        support = self.data / "gog-support" / self.id
+        if support.is_dir() and support.resolve() == support:
+            shutil.rmtree(support)
+        for _ in range(3):
+            current_stat = self.index.lstat()
+            current, _ = _read_regular_json(self.index)
+            rows = [row for row in current["installed"] if row.get("appName") != self.id]
+            atomic_json(backup, current)
+            try:
+                return atomic_json(self.index, {**current, "installed": rows}, expected=current_stat)
+            except InstallError:
+                continue  # Another game's entry changed. Reread so it isn't lost.
+        raise InstallError("Files removed, but Heroic’s install list kept changing. Select Uninstall again to finish.")
 
 
 RUNNERS = {"legendary": Epic, "nile": Amazon, "gog": GOG}

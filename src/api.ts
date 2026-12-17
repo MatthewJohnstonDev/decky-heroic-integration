@@ -49,9 +49,12 @@ export type InstallPlan = {
   language: string;
 };
 
+export type UninstallPlan = { token: string; path: string; missing: boolean };
+
 export type Download = {
   id: string;
   key: string;
+  action?: "uninstall";
   title: string;
   path: string;
   download: number;
@@ -71,6 +74,14 @@ export const api = {
     getRpc<[string, string, string], { job: Download } | { error: string }>(
       "start_install",
     )(key, token, drive),
+  prepareUninstall: (key: string) =>
+    getRpc<[string], UninstallPlan | { error: string }>("prepare_uninstall")(
+      key,
+    ),
+  startUninstall: (key: string, token: string) =>
+    getRpc<[string, string], { job: Download } | { error: string }>(
+      "start_uninstall",
+    )(key, token),
   downloadStatus: () => getRpc<[], Download | null>("download_status")(),
   dismissDownload: (id: string) =>
     getRpc<[string], boolean>("dismiss_download")(id),

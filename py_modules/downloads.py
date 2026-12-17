@@ -1,4 +1,4 @@
-"""One background transfer at a time, independent of Steam's page lifetime."""
+"""One background install or uninstall at a time, independent of Steam's page lifetime."""
 from __future__ import annotations
 
 import asyncio
@@ -43,11 +43,28 @@ def drives(home: Path):
             continue
 
 
-def validate_game(cache: Path, key: str, blocked: dict | None = None):
-    runner, _, app_id = key.partition(":")
+BUSY = "Another Heroic install or uninstall is in progress. Check Quick Access."
+
+
+def find_game(cache: Path, key: str, blocked: dict | None):
+    runner = key.partition(":")[0]
     if not cache.is_dir() or cache.resolve() != cache or runner not in RUNNERS:
         raise InstallError("Background installation requires the Heroic Flatpak.")
-    game = next((g for g in snapshot(cache, blocked=blocked)["games"] if g["key"] == key), None)
+    return next((g for g in snapshot(cache, blocked=blocked)["games"] if g["key"] == key), None)
+
+
+def require_empty_queue(cache: Path, action: str):
+    try:
+        manager, _ = _read_regular_json(cache.parent / "store/download-manager.json")
+    except FileNotFoundError:
+        manager = {}
+    if not isinstance(manager, dict) or manager.get("queue", []) != []:
+        raise InstallError(f"Check Heroic’s download queue before {action}.")
+
+
+def validate_game(cache: Path, key: str, blocked: dict | None = None):
+    runner, _, app_id = key.partition(":")
+    game = find_game(cache, key, blocked)
     if not game or game["installed"]:
         raise InstallError("Library changed. Refresh before installing.")
     if game["externalInstaller"]:
@@ -56,17 +73,51 @@ def validate_game(cache: Path, key: str, blocked: dict | None = None):
     state = installation_state(cache, include_empty=True)
     if key in state["installed"]:
         raise InstallError("An installation is already registered. Check or repair it in Heroic.")
-    try:
-        manager, _ = _read_regular_json(cache.parent / "store/download-manager.json")
-    except FileNotFoundError:
-        manager = {}
-    if not isinstance(manager, dict) or manager.get("queue", []) != []:
-        raise InstallError("Check Heroic’s download queue before starting another installation.")
+    require_empty_queue(cache, "starting another installation")
     if runner not in state["runners"] and (cache.parent / INSTALLED_MANIFESTS[runner]).exists():
         raise InstallError("Could not verify Heroic’s installed games. Refresh Heroic first.")
     tool = RUNNERS[runner](cache.parent, app_id)
     tool.check()
     return game, tool
+
+
+def other_installs(cache: Path, key: str):
+    """Every other folder Heroic lists, so a whole-folder delete can't take one with it."""
+    for runner, manifest in INSTALLED_MANIFESTS.items():
+        try:
+            data, _ = _read_regular_json(cache.parent / manifest)
+        except FileNotFoundError:
+            continue
+        if runner == "legendary":
+            rows = data.items()
+        else:
+            rows = ((row.get("id") or row.get("appName"), row)
+                    for row in (data["installed"] if runner == "gog" else data))
+        for app_id, row in rows:
+            path = row.get("install_path") or row.get("path")
+            if f"{runner}:{app_id}" != key and path:
+                yield Path(path)
+
+
+def validate_removal(home: Path, cache: Path, key: str, blocked: dict | None = None):
+    runner, _, app_id = key.partition(":")
+    game = find_game(cache, key, blocked)
+    if not game or not game["installed"]:
+        raise InstallError("Library changed. Refresh before uninstalling.")
+    if game["externalInstaller"]:
+        raise InstallError("This title needs another launcher. Use Heroic to uninstall it.")
+    require_empty_queue(cache, "uninstalling")
+    tool = RUNNERS[runner](cache.parent, app_id)
+    folder = Path(tool.registered() or "")
+    if not folder.is_absolute() or ".." in folder.parts:
+        raise InstallError("Could not find this game’s folder. Check it in Heroic.")
+    # The store tools drop the registration even if they couldn't reach the
+    # files. An unplugged drive would leave the game behind, but unlisted.
+    if not folder.is_dir() and not (folder.parent.is_dir() and any(folder.parent.iterdir())):
+        raise InstallError("Game folder not found. Reconnect its drive, then retry.")
+    bases = [Path(drive["path"]) for drive in drives(home)]
+    tool.check_removal(folder, [home, *bases, *other_installs(cache, key)])
+    return game, tool, folder
 
 
 def folder_identity(folder: Path):
@@ -180,7 +231,8 @@ def _launched_game(args: list[str]) -> str | None:
     return None
 
 
-async def require_idle(cache: Path, blocked: dict | None = None):
+async def require_idle(cache: Path, blocked: dict | None = None) -> set[str]:
+    """Refuse to share Heroic's files with a live launcher. Returns the games being played."""
     if os.getuid() == 0:
         raise InstallError("Background installs require Decky to run this plugin as your desktop user.")
     # Flatpak retains the rows for recently exited probes even after both
@@ -220,6 +272,7 @@ async def require_idle(cache: Path, blocked: dict | None = None):
         state = await asyncio.to_thread(installation_state, cache, blocked=blocked)
         if not playing.issubset(state["installed"]) or state["queued"]:
             raise InstallError("Check the running Heroic game and its download queue, then retry.")
+    return playing
 
 
 class Downloads:
@@ -228,9 +281,10 @@ class Downloads:
         self.cache = self.home / FLATPAK_CACHE
         self.journal = settings.resolve() / "downloads.json"
         self.lock = asyncio.Lock()
-        self.plan = None
+        self.plan = self.removal = None
         self.proc = self.task = self.job = None
         self.partials = {}
+        self.kept = {}  # Folders with files left by an uninstall. A reinstall may reuse them.
         self.blocked = {}
         self.closed = False
         try:
@@ -239,12 +293,21 @@ class Downloads:
                 self.partials = saved["partials"]
                 if isinstance(saved.get("blocked"), dict):
                     self.blocked = saved["blocked"]
+                if isinstance(saved.get("kept"), dict):
+                    self.kept = saved["kept"]
                 job = saved.get("job")
                 if isinstance(job, dict) and job.get("status") in ("running", "cancelling", "interrupted"):
                     key = job.get("key")
                     if not isinstance(key, str) or not isinstance(job.get("id"), str):
                         return
                     interrupted = job["status"] != "interrupted"
+                    if job.get("action") == "uninstall":
+                        if key in installation_state(self.cache, blocked=self.blocked)["installed"]:
+                            self.job = dict(job, status="interrupted",
+                                            message="Uninstall interrupted. Select Uninstall again to finish.")
+                        if interrupted:
+                            self.save()
+                        return
                     if interrupted and key.startswith(("legendary:", "nile:")) and key in self.partials:
                         self._record_failure(key)
                     if key not in installation_state(self.cache, blocked=self.blocked)["installed"]:
@@ -258,7 +321,8 @@ class Downloads:
 
     def save(self):
         self.journal.parent.mkdir(parents=True, exist_ok=True)
-        atomic_json(self.journal, {"job": self.job, "partials": self.partials, "blocked": self.blocked})
+        atomic_json(self.journal, {"job": self.job, "partials": self.partials, "blocked": self.blocked,
+                                   "kept": self.kept})
 
     def _record_failure(self, key):
         fingerprint = failed_registration(self.cache, key)
@@ -290,7 +354,7 @@ class Downloads:
 
     async def prepare(self, key):
         if self.lock.locked() or self.busy or self.closed:
-            return {"error": "Another installation is in progress. Check Quick Access."}
+            return {"error": BUSY}
         async with self.lock:
             self.plan = None
             try:
@@ -350,7 +414,7 @@ class Downloads:
         if created:
             folder.mkdir(parents=True)
         identity = folder_identity(folder)
-        if not created and identity != self.partials.get(key):
+        if not created and identity not in (self.partials.get(key), self.kept.get(key)):
             raise InstallError("That folder is already in use. Choose another drive or use Heroic.")
         return folder, identity, created
 
@@ -365,7 +429,7 @@ class Downloads:
     async def start(self, key, token, drive):
         async with self.lock:
             if self.busy or self.closed:
-                return {"error": "Another installation is in progress."}
+                return {"error": BUSY}
             if not self.plan or self.plan[0] != token or self.plan[2] != key or time.monotonic() - self.plan[1] > 300:
                 return {"error": "Installation details expired. Retry to get current sizes."}
             _, _, _, package, offered, register_only = self.plan
@@ -449,8 +513,8 @@ class Downloads:
                     if job["key"] in self.blocked:
                         message = "Installation incomplete. Check or repair the registered game in Heroic."
             else:
-                self.partials.pop(job["key"], None)
-                self.blocked.pop(job["key"], None)
+                for saved in (self.partials, self.blocked, self.kept):
+                    saved.pop(job["key"], None)
                 job["percent"] = 100
             self.proc = None
             job.update(status=status, message=message, speed=0, eta="")
@@ -459,7 +523,91 @@ class Downloads:
             except OSError:
                 pass  # The next startup still reconciles the original journal with the manifests.
 
+    async def prepare_uninstall(self, key):
+        if self.lock.locked() or self.busy or self.closed:
+            return {"error": BUSY}
+        async with self.lock:
+            self.removal = None
+            try:
+                _, _, folder = await self._check_removal(key)
+                token = secrets.token_hex(16)
+                self.removal = (token, time.monotonic(), key, folder)
+                return {"token": token, "path": str(folder), "missing": not folder.is_dir()}
+            except InstallError as error:
+                return {"error": str(error)}
+            except (OSError, asyncio.TimeoutError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+                return {"error": "Could not read Heroic’s installed games. Refresh Heroic and retry."}
+
+    async def _check_removal(self, key):
+        found = await asyncio.to_thread(validate_removal, self.home, self.cache, key, self.blocked)
+        if key in await require_idle(self.cache, self.blocked):
+            raise InstallError("Exit the game before uninstalling it.")
+        return found
+
+    async def start_uninstall(self, key, token):
+        async with self.lock:
+            if self.busy or self.closed:
+                return {"error": BUSY}
+            if not self.removal or self.removal[0] != token or self.removal[2] != key or time.monotonic() - self.removal[1] > 300:
+                return {"error": "Uninstall details expired. Retry to check the game folder."}
+            confirmed = self.removal[3]
+            try:
+                game, tool, folder = await self._check_removal(key)
+                if folder != confirmed:
+                    raise InstallError("The game folder changed. Retry to check the new location.")
+                previous = self.job
+                self.job = {"id": token, "key": key, "title": game["title"], "path": str(folder),
+                            "action": "uninstall", "download": 0, "percent": 0, "received": 0, "speed": 0,
+                            "eta": "", "status": "running", "message": ""}
+                try:
+                    if self.closed:
+                        raise InstallError("Plugin is unloading.")
+                    self.save()
+                except Exception:
+                    self.job = previous
+                    raise
+                self.removal = None
+                self.task = asyncio.create_task(self.remove(tool, folder))
+                return {"job": self.job.copy()}
+            except InstallError as error:
+                return {"error": str(error)}
+            except (OSError, asyncio.TimeoutError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+                return {"error": "Could not start uninstalling. Check the game in Heroic."}
+
+    async def remove(self, tool, folder):
+        job = self.job
+        key = job["key"]
+        status, message = "failed", "Could not finish uninstalling. Retry, or uninstall the game in Heroic."
+        try:
+            if isinstance(tool, GOG):
+                await asyncio.to_thread(tool.remove, folder, self.journal.with_name("gog-installed.backup.json"))
+            else:
+                await self._download(tool.uninstall())
+            # Both tools can exit successfully without removing anything, or
+            # report a failure after finishing. Heroic's list decides.
+            if await asyncio.to_thread(tool.registered) is None:
+                status, message = "done", "Uninstalled."
+                for saved in (self.partials, self.blocked, self.kept):
+                    saved.pop(key, None)
+                if folder.is_dir():
+                    self.kept[key] = folder_identity(folder)
+                    message = f"Uninstalled. Some files were kept in {folder}"
+        except InstallError as error:
+            message = str(error)
+        except Exception:
+            pass  # Keep the generic message. Never relay raw runner output.
+        finally:
+            await stop_process(self.proc)
+            self.proc = None
+            job.update(status=status, message=message, speed=0, eta="")
+            try:
+                self.save()
+            except OSError:
+                pass  # The next startup reconciles the journal with Heroic's list.
+
     async def cancel(self, token):
+        if self.busy and self.job.get("action") == "uninstall":
+            return self.job  # Stopping halfway would leave a broken game listed as installed.
         if self.busy and self.job["id"] == token:
             if self.job["status"] == "running" and (self.proc is None or self.proc.returncode is None):
                 self.job["status"] = "cancelling"
@@ -469,5 +617,11 @@ class Downloads:
 
     async def close(self):
         self.closed = True
-        if self.busy:
+        if self.busy and self.job.get("action") == "uninstall":
+            # Usually finishes in seconds. Decky stops waiting soon after.
+            await asyncio.wait({self.task}, timeout=4)
+            if self.proc:
+                await stop_process(self.proc)
+                await self.task
+        elif self.busy:
             await self.cancel(self.job["id"])

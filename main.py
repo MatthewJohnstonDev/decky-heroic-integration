@@ -494,6 +494,12 @@ class Plugin:
     async def start_install(self, heroic_key: str, token: str, drive: str):
         return await self._installer().start(_validate_heroic_key(heroic_key), token, drive)
 
+    async def prepare_uninstall(self, heroic_key: str):
+        return await self._installer().prepare_uninstall(_validate_heroic_key(heroic_key))
+
+    async def start_uninstall(self, heroic_key: str, token: str):
+        return await self._installer().start_uninstall(_validate_heroic_key(heroic_key), token)
+
     async def download_status(self):
         return self._installer().job
 

@@ -2,6 +2,7 @@ import { toaster } from "@decky/api";
 import { findInstallManager } from "./native/discovery";
 import { api } from "./api";
 import { showInstaller } from "./InstallDialog";
+import { showUninstaller } from "./UninstallDialog";
 import { activeDownload } from "./downloads";
 import { applyInstallationState, getSession } from "./session";
 import { updateManagedOptions } from "./shortcuts";
@@ -20,12 +21,12 @@ import {
 
 function notify(game: Game, message: string) {
   void api
-    .logDiagnostic(`Install ${heroicKeyOf(game)}: ${message}`)
+    .logDiagnostic(`Heroic ${heroicKeyOf(game)}: ${message}`)
     .catch(() => {});
   try {
     toaster?.toast?.({ title: game.title, body: message, playSound: false });
   } catch {
-    // Toast availability must not affect the install request.
+    // Toast availability must not affect the request.
   }
 }
 
@@ -181,11 +182,24 @@ export function installHeroicHandoff(host: NativeSteamHost) {
     }
   }
 
+  // Steam has already asked for confirmation. The dialog then shows which
+  // folder Heroic uses, checks it and starts the uninstall.
+  function requestUninstall(id: number, game: Game) {
+    if (disposed) return;
+    const live = getHeroicGameByShortcutId(id);
+    if (!live || heroicKeyOf(live) !== heroicKeyOf(game))
+      return notify(game, "Shortcut changed. Refresh your library.");
+    if (!live.installed) return notify(game, "Already uninstalled.");
+    if (getSession().capabilities?.installMode !== "flatpak")
+      return notify(game, "Open Heroic to uninstall this game.");
+    showUninstaller({ host, game: live });
+  }
+
   const remove = installNativeInstallWizardPatch(
     host,
     manager,
     request,
-    (game) => notify(game, "Use Heroic to uninstall this game."),
+    requestUninstall,
   );
   schedule();
   return () => {

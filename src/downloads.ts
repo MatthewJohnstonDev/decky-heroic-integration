@@ -107,9 +107,12 @@ export function watchDownloads(host: Host) {
         const changed = applyInstallationState(state);
         const session = getSession();
         const game = session.games.find((g) => heroicKeyOf(g) === next.key);
+        // Launch options depend on both states: an uninstalled game must not
+        // keep the flag that hides Heroic's window.
+        const expected = next.action !== "uninstall";
         if (
-          game?.installed &&
-          state.installed[next.key] &&
+          game?.installed === expected &&
+          !!state.installed[next.key] === expected &&
           !state.queued.includes(next.key) &&
           !changed.includes(game)
         )

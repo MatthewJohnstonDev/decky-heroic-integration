@@ -15,8 +15,8 @@
 | Presentation | `src/QuickAccess.tsx`, `src/HeroicLibraryPage.tsx`, `src/GameDetailView.tsx` | Both browsers share search and ordering in `src/libraryFilter.ts`. |
 | Backend calls and state | `src/api.ts`, `src/session.ts` | Typed Decky calls, in-flight refresh, live shortcut inventory, install state and notifications. |
 | Shortcut operations | `src/shortcuts.ts`, `src/steam.ts` | Decide what may change, then perform verified Steam calls. `src/sync.ts` sequences bulk work. |
-| Background installs | `py_modules/downloads.py`, `py_modules/installers.py` | Check library, queue, process ownership and drives. Orchestrate a single transfer, parse progress, verify completion and persist recovery state. |
-| Install dialog and progress | `src/InstallDialog.tsx`, `src/downloads.ts` | One controller dialog across all entry points. Poll active transfers without rebuilding Steam collections. |
+| Background installs and uninstalls | `py_modules/downloads.py`, `py_modules/installers.py` | Check library, queue, process ownership and drives. Run a single install or uninstall, parse progress, verify completion and persist recovery state. |
+| Dialogs and progress | `src/modal.ts`, `src/InstallDialog.tsx`, `src/UninstallDialog.tsx`, `src/downloads.ts` | One controller dialog across all entry points. Poll active transfers without rebuilding Steam collections. |
 | Heroic data and matching | `py_modules/heroic.py`, `matcher.py`, `metadata.py`, `storage.py` | Read local Heroic files, rank releases, fetch public metadata and persist plugin data. |
 | Native Steam | `src/nativeSteam.ts` | Expose a small interface to the modules listed below. |
 
@@ -39,7 +39,7 @@
 
 - Target: x86_64 Flatpak v2.22.4. Verify `BIN` and runner arguments with
   `flatpak run --command=/app/bin/heroic/resources/app.asar.unpacked/build/bin/x64/linux/legendary com.heroicgameslauncher.hgl install --help`.
-  Repeat for `nile install` and `gogdl download`. Compare the config environment
+  Repeat for `legendary uninstall`, `nile install`, `nile uninstall` and `gogdl download`. Compare the config environment
   and output fields against Heroic’s `src/backend/storeManagers` implementations.
 - `prepare_install` fetches sizes only. `start_install` consumes a five-minute
   plan and revalidates the game and storage. Paths and CLI arguments come from
@@ -63,6 +63,18 @@
   known failed registration. A repair that leaves the entry identical requires
   re-registering the game in Heroic with updated details. Never delete a
   runner's registration to enable retry.
+- Uninstall never trusts an exit code. Legendary and Nile drop a registration
+  even if they couldn't delete the files, so `validate_removal` requires the
+  game folder, or a non-empty parent if the folder is already gone. An empty
+  parent may be the mount point of an unplugged drive. Heroic's install list
+  decides the result.
+- GOGDL has no uninstall command. `GOG.remove` follows Heroic's
+  `storeManagers/gog/games.ts`: folder, GOGDL manifest, support files, then the
+  `installed.json` row. It requires `goggame-<id>.info` in the folder, and deletes
+  it last so an interrupted removal can be retried. Unlike Heroic, it doesn't run
+  `unins000.exe` in the Wine prefix, so GOG registry entries stay there.
+- `downloads.json` records folders with files left by an uninstall under `kept`.
+  A reinstall may reuse them, but they don't count as a partial download.
 - Check [Heroic’s GOG install schema](https://github.com/Heroic-Games-Launcher/HeroicGamesLauncher/blob/v2.22.4/src/backend/storeManagers/gog/games.ts#L408-L462)
   before enabling other builds. Verify GOGDL's completion manifest, the optional
   recovery backup and a cold Heroic launch. Heroic can rewrite identical GOG
@@ -93,7 +105,7 @@ Use disposable shortcuts. Note existing artwork, controller profiles and launch 
 1. Start Gaming Mode without opening Quick Access. Check All Games, Installed, a normal Steam game and a hidden game. Toggle native injection off and back on.
 2. Find an existing Heroic shortcut with custom flags. Sync twice. Verify no duplicate or flag change. Repeat with a new shortcut created from each browser.
 3. On a matched shortcut, check Store Page, compatibility, ProtonDB and HLTB if installed. Launch in Gaming Mode, complete any account prompt, then use **Return to [game title]** with a controller. Check the game is visible and accepts input. Clear the match and check that the previous release's details disappear.
-4. Test one small game per store. Confirm no Heroic window appears, select removable storage, check the separate Downloads row and cancel from Quick Access. Retry on the same drive. Verify Installed, Play, controller, overlay, and recognition by Heroic after restart. Test the explicit fallback separately.
+4. Test one small game per store. Confirm no Heroic window appears, select removable storage, check the separate Downloads row and cancel from Quick Access. Retry on the same drive. Verify Installed, Play, controller, overlay, and recognition by Heroic after restart. Test the explicit fallback separately. Uninstall each one, from the Steam page at least once. Check the folder is gone, the Steam page offers Install, Heroic agrees after a restart, and reinstalling works. Try once with the game running and once with its drive unplugged. Both must be refused.
 5. Replace a disposable managed shortcut with a user shortcut for the same game. Refresh, then check cleanup skips the replacement. Test cleanup of one unchanged managed shortcut.
 6. Reload the plugin and restart Steam. Check Home, both library collections, manual matches, launch options and a normal Steam game again.
 7. Sync a Heroic game also owned on Steam with the Steam copy uninstalled. Repeat with Steam Families. Confirm the skip count, then explicitly add the Heroic version and confirm the next sync reuses it.

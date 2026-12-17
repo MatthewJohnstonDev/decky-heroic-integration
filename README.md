@@ -1,7 +1,7 @@
 # decky-heroic-integration
 Seamlessly integrate Heroic Games Launcher into Steam Gaming Mode, with native library browsing, enriched game metadata and unified game management. Make games owned through Epic, GOG and Amazon feel like native Steam games, whilst retaining Heroic as the underlying launcher and source of truth.
 
-## Alpha 3
+## Alpha 4
 
 This is a testing build. Native library integration and background installs
 are new and experimental. It targets Decky Loader 4.0.0. Steam client updates can change
@@ -9,7 +9,7 @@ individual native features. See the [maintenance guide](MAINTENANCE.md)
 for the compatibility check, module map and Gaming Mode test steps.
 
 - **Heroic library**: Reads Epic, GOG and Amazon caches from Heroic Flatpak (or native config fallback). Store sign-in stays with Heroic. The plugin does not read storefront credentials or tokens.
-- **Background installation (experimental)**: Uses Heroic Flatpak's bundled Legendary, Nile and GOGDL tools. Select storage and track progress in Gaming Mode. GOG registration also updates Heroic's install list as described below.
+- **Background install and uninstall (experimental)**: Uses Heroic Flatpak's bundled Legendary, Nile and GOGDL tools. Select storage and track progress in Gaming Mode. GOG registration also updates Heroic's install list as described below.
 - **Native Steam Library (test build)**
   Synced games appear in All Games. Installed follows Heroic’s install manifests.
   Steam’s Game Info uses the matched release for its Store Page and native
@@ -30,7 +30,7 @@ for the compatibility check, module map and Gaming Mode test steps.
 - **Read-only interoperability bridge**:
   - Exposes a frozen, non-invasive `window.__HEROIC_INTEGRATION__` API (`version: 1`) with `getSteamAppIdForShortcut(shortcutId)`, `getEntryForShortcut(shortcutId)`, `getAllShortcutMappings()`, and `subscribe(listener)` so companion Decky plugins can optionally look up Steam catalogue IDs for Heroic shortcuts without conflicting UI patches.
 
-[Download the Alpha 3 plugin ZIP](https://github.com/MatthewJohnstonDev/decky-heroic-integration/releases/download/v0.1.0-alpha.3/decky-heroic-integration.zip)
+[Download the Alpha 4 plugin ZIP](https://github.com/MatthewJohnstonDev/decky-heroic-integration/releases/download/v0.1.0-alpha.4/decky-heroic-integration.zip)
 or [check all releases](https://github.com/MatthewJohnstonDev/decky-heroic-integration/releases)
 for newer builds. GitHub's `latest` link skips prereleases. In **Assets**, choose
 `decky-heroic-integration.zip` and leave it zipped for Decky. The automatic
@@ -67,7 +67,7 @@ The installer targets Windows base games. Amazon uses its reported download
 size as a disk estimate. GOG supports generation 2 builds and selects English
 when offered, otherwise the first available language. For DLCs, other languages,
 Linux builds, EA/Ubisoft launchers or advanced setup use **Open Heroic instead**.
-Continue using Heroic for updates, repairs, prerequisites and uninstall.
+Continue using Heroic for updates, repairs and prerequisites.
 
 Legendary and Nile register installations themselves. GOGDL does not: after
 checking the downloaded manifest and folder, the plugin backs up
@@ -77,6 +77,24 @@ list contents changed, registration stops. Close Heroic, reconnect the original
 drive and select **Install** again. If the plugin verifies the existing folder
 and GOG build, choose **Finish installation** to register it without downloading
 it again. Otherwise, use Heroic's import option on the folder shown in Quick Access.
+
+### Uninstall a game
+
+Choose **Uninstall** in Quick Access or the full-screen library. With native
+integration and **Set Platform Metadata to Steam** enabled, you can also use
+**Manage → Uninstall** on the Steam game page. The dialog shows the folder
+before anything is deleted. Exit the game and close the Heroic launcher first.
+An uninstall can't be cancelled once it starts.
+
+- **Epic and Amazon**: Removes the files the store installed. Files added later,
+  such as mods, stay in the folder. A later install on the same drive reuses it.
+- **GOG**: Deletes the whole game folder, including any saves or mods inside it,
+  as Heroic does. The plugin backs up Heroic's install list first. It refuses a
+  folder it can't identify as that game, or one that could contain other files.
+
+The Wine prefix, Heroic settings and Steam shortcut are kept. Saves stored in
+the prefix survive, and a synced game returns to **Install**. If the game's drive
+is disconnected, reconnect it first. Use Heroic for EA and Ubisoft titles.
 
 ### Avoid duplicate Steam games
 
@@ -153,6 +171,6 @@ Flatpak launch, overlay, native cards and restart persistence need device testin
 ## Releases
 
 Push an annotated tag matching the package version (for example,
-`v0.1.0-alpha.3`) to build, test and publish the ZIP. The tag message becomes
+`v0.1.0-alpha.4`) to build, test and publish the ZIP. The tag message becomes
 the release notes. Versions with a hyphen are marked as prereleases. The
 manual workflow accepts an existing tag to rebuild its asset.

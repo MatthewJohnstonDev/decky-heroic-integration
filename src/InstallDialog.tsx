@@ -4,7 +4,6 @@ import {
   DialogHeader,
   DropdownItem,
   ModalRoot,
-  showModal,
 } from "@decky/ui";
 import { useEffect, useState } from "react";
 import { api, type InstallPlan } from "./api";
@@ -16,6 +15,7 @@ import {
   trackDownload,
   useDownload,
 } from "./downloads";
+import { openDialog } from "./modal";
 import { getSession, sessionSignal } from "./session";
 import { heroicKeyOf, openHeroicLauncher, type Game, type Host } from "./steam";
 
@@ -64,7 +64,9 @@ export function DownloadRow({
       }}
     >
       <div style={{ fontSize: 15, fontWeight: 600 }}>Heroic · {job.title}</div>
-      {active && job.download === 0 ? (
+      {active && job.action === "uninstall" ? (
+        <div>Uninstalling…</div>
+      ) : active && job.download === 0 ? (
         <div>Registering existing files in Heroic…</div>
       ) : active ? (
         <>
@@ -98,7 +100,7 @@ export function DownloadRow({
             onClick={() => {
               setError("");
               void dismissDownload(job.id).catch(() =>
-                setError("Could not dismiss download. Try again."),
+                setError("Could not dismiss this message. Try again."),
               );
             }}
           >
@@ -224,7 +226,7 @@ function InstallDialog({
       bDisableBackgroundDismiss={busy}
     >
       <DialogHeader>
-        {monitoring ? "Heroic download" : `Install ${game.title}`}
+        {monitoring ? "Heroic is busy" : `Install ${game.title}`}
       </DialogHeader>
       <DialogBody>
         {monitoring ? (
@@ -331,27 +333,8 @@ function InstallDialog({
   );
 }
 
-let modal: ReturnType<typeof showModal> | undefined;
 export function showInstaller(props: Props) {
-  if (modal) return;
-  function release() {
-    if (modal === opened) modal = undefined;
-  }
-  const opened = showModal(
-    <InstallDialog {...props} release={release} />,
-    undefined,
-    {
-      strTitle: "Heroic installation",
-      bNeverPopOut: true,
-      fnOnClose: release,
-    },
-  );
-  modal = opened;
-  void opened.ClosedPromise?.then(release, release);
-}
-
-export function closeInstaller() {
-  const opened = modal;
-  modal = undefined;
-  opened?.Close();
+  openDialog("Heroic installation", (release) => (
+    <InstallDialog {...props} release={release} />
+  ));
 }

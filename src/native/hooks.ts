@@ -230,13 +230,12 @@ export function installNativeInstallWizardPatch(
   host: NativeSteamHost,
   manager: object | undefined,
   requestInstall: (id: number, game: Game) => void,
-  explainUninstall: (game: Game) => void,
+  requestUninstall: (id: number, game: Game) => void,
 ): () => void {
   function intercept(id: number, uninstall = false) {
     const game = injectionEnabled && shortcutToGame.get(id);
     if (!game) return false;
-    if (uninstall) explainUninstall(game);
-    else requestInstall(id, game);
+    (uninstall ? requestUninstall : requestInstall)(id, game);
     return true;
   }
   const app = safeWrapMethod(

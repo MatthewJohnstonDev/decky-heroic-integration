@@ -453,14 +453,14 @@ test("native Steam collection patch injects all synced Heroic games into All Gam
   };
 
   const cleanup = installNativeCollectionPatch(mockHost);
-  const installRequests = [], uninstallNotices = [];
+  const installRequests = [], uninstallRequests = [];
   const manager = {
     InstallApp(...args) { wizardCalls.push(args); },
   };
   const originalInstall = manager.InstallApp;
   const cleanupWizard = installNativeInstallWizardPatch(mockHost, manager,
     (id, game) => installRequests.push([id, game.key]),
-    (game) => uninstallNotices.push(game.key));
+    (id, game) => uninstallRequests.push([id, game.key]));
   const cleanupStore = installNativeStoreLinkPatch(mockHost, mockNav);
   const cleanupDetails = installNativeAppDetailsPatch(mockHost);
   updateNativeLibraryRegistry(
@@ -584,7 +584,7 @@ test("native Steam collection patch injects all synced Heroic games into All Gam
   mockHost.SteamClient.Installs.OpenInstallWizard([2002]);
   mockHost.SteamClient.Installs.OpenUninstallWizard([2001], false);
   assert.deepEqual(installRequests, [[2002, "gog:B"], [2002, "gog:B"]]);
-  assert.deepEqual(uninstallNotices, ["legendary:A"]);
+  assert.deepEqual(uninstallRequests, [[2001, "legendary:A"]]);
   assert.equal(runCalls.length, 0);
   assert.equal(wizardCalls.length, 0);
   manager.InstallApp(10, "client");

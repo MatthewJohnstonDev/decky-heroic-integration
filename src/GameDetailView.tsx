@@ -1,5 +1,6 @@
 import { performShortcutAction, syncShortcutArt } from "./shortcuts";
 import { DownloadRow, showInstaller } from "./InstallDialog";
+import { showUninstaller } from "./UninstallDialog";
 import { api } from "./api";
 import { DialogButton, Focusable, Navigation, showModal } from "@decky/ui";
 import { useEffect, useRef, useState } from "react";
@@ -326,6 +327,13 @@ export function GameDetailView({
                       </DialogButton>
                     </>
                   )}
+                  <DialogButton
+                    className="dhi-btn-secondary"
+                    disabled={busy}
+                    onClick={() => showUninstaller({ host, game })}
+                  >
+                    Uninstall
+                  </DialogButton>
                 </>
               ) : (
                 <>

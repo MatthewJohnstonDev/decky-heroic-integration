@@ -206,7 +206,7 @@ def detect_capabilities(home: Path) -> Dict[str, Any]:
             "readLibrary": flatpak_detected or native_detected,
             "launchViaSteamShortcut": flatpak_detected,
             "installControl": "flatpak-runners" if flatpak_detected else "heroic-handoff",
-            "uninstallControl": "heroic-handoff",
+            "uninstallControl": "flatpak-runners" if flatpak_detected else "heroic-handoff",
             "downloadProgress": flatpak_detected,
         },
     }

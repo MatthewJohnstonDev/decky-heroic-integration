@@ -1,7 +1,7 @@
 import { api } from "./api";
 import { installHeroicHandoff } from "./install";
 import { watchDownloads } from "./downloads";
-import { closeInstaller } from "./InstallDialog";
+import { closeDialog } from "./modal";
 import { installDownloadsPage } from "./native/downloadsPage";
 import { definePlugin, routerHook } from "@decky/api";
 import { Navigation } from "@decky/ui";
@@ -54,7 +54,7 @@ export default definePlugin(() => {
   install("collections", () => installNativeCollectionPatch(host));
   install("downloadStatus", () => watchDownloads(host));
   install("downloadsPage", installDownloadsPage);
-  install("installer", () => closeInstaller);
+  install("installer", () => closeDialog);
   install("installWizard", () => installHeroicHandoff(host));
   install("storeLink", () => installNativeStoreLinkPatch(host, Navigation));
   install("appDetails", () => installNativeAppDetailsPatch(host));

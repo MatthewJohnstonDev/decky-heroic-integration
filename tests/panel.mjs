@@ -50,7 +50,7 @@ const plan = {
   ],
 };
 let download, planError;
-const starts = [];
+const starts = [], uninstalls = [];
 const installManager = {
   InstallApp() { throw Error("Should not reach Steam install wizard"); },
   ResetInstallState() {},
@@ -245,6 +245,13 @@ globalThis.window = {
             download = { id: args[1], title: "Café Racer", key: args[0], percent: 0, speed: 0,
               status: "running", download: plan.download, path: "/test", message: "" };
             return {job: structuredClone(download)};
+          case "prepare_uninstall": return planError ? {error: planError}
+            : {token: "remove-1", path: "/run/media/deck/SD/Games/Heroic/Test", missing: false};
+          case "start_uninstall":
+            uninstalls.push(args);
+            download = { id: args[1], title: "Café Racer", key: args[0], action: "uninstall", percent: 0,
+              speed: 0, status: "running", download: 0, path: "/test", message: "" };
+            return {job: structuredClone(download)};
           case "download_status": return structuredClone(download);
           case "dismiss_download":
             if (args[0] !== download?.id || ["running", "cancelling"].includes(download.status)) return false;
@@ -438,7 +445,7 @@ const initialSettings = structuredClone(settings);
 const freshMatches = new Map();
 test.beforeEach(() => {
   freshMatches.clear();
-  starts.length = modals.length = notices.length = 0;
+  starts.length = uninstalls.length = modals.length = notices.length = 0;
   planError = download = null;
   installState.runners = ["gog"];
   installState.queued = [];
@@ -968,6 +975,77 @@ test("Steam Install selects storage, downloads in background, then enables Play 
   assert.deepEqual(runs, []);
   def.onDismount();
   assert.equal(route.renderFunc, orig);
+});
+
+for (const missed of [false, true]) {
+  test(`Steam Uninstall confirms the folder, then offers Install again${missed ? " after a missed completion" : ""}`, async (t) => {
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    const steam = [];
+    window.SteamClient.Installs = { OpenUninstallWizard(...args) { steam.push(args); } };
+    const amazon = games.find(g => g.key === "nile:123");
+    installState.runners = ["nile"];
+    installState.installed["nile:123"] = {installSizeBytes: plan.disk};
+    const app = addInstallShortcut("nile");
+    appDetails.get(app.appid).strLaunchOptions =
+      'run com.heroicgameslauncher.hgl --no-gui "heroic://launch?appName=123&runner=nile"';
+    let def = plugin();
+    t.after(() => {
+      def.onDismount();
+      amazon.installed = true;
+      delete window.SteamClient.Installs;
+    });
+    const panel = await mountElement(t, def.content);
+    assert.equal(app.local_per_client_data.display_status, 11);
+    await act(async () => window.SteamClient.Installs.OpenUninstallWizard([app.appid], "0", true));
+    assert.equal(modals.length, 1);
+    const dialog = await mountElement(t, modals[0]);
+    assert.match(dialog.content(), /SD\/Games\/Heroic\/Test/);
+    assert.deepEqual(uninstalls, []);
+    await dialog.click("Uninstall");
+    assert.deepEqual(uninstalls, [["nile:123", "remove-1"]]);
+    await act(async () => t.mock.timers.tick(1));
+    assert.match(panel.content(), /Uninstalling…/);
+    assert.ok(!panel.labels().includes("Cancel download"));
+    assert.equal(app.installed, true);
+
+    delete installState.installed["nile:123"];
+    Object.assign(download, {status: "done", message: "Uninstalled."});
+    if (missed) {
+      def.onDismount();
+      amazon.installed = false;
+      def = plugin();
+      await mountElement(t, def.content);
+    }
+    await act(async () => t.mock.timers.tick(1000));
+    assert.equal(app.local_per_client_data.display_status, 9);
+    assert.deepEqual(writes, [[app.appid, 'run com.heroicgameslauncher.hgl "heroic://launch?appName=123&runner=nile"']]);
+    if (!missed) assert.equal(notices.at(-1), "Uninstalled.");
+    assert.ok(allApps.includes(app), "the shortcut stays for a reinstall");
+    assert.deepEqual([steam, runs], [[], []]);
+  });
+}
+
+test("Quick Access can uninstall without a shortcut and shows why it was refused", async (t) => {
+  settings.injectIntoNativeLibrary = false;
+  const def = plugin();
+  t.after(() => def.onDismount());
+  const panel = await mountElement(t, def.content);
+  await panel.search("cafe");
+  await panel.choose("Store", "GOG");
+  await panel.click("Café Racer");
+  assert.ok(!panel.labels().includes("Uninstall"));
+  await panel.click("Back to library");
+  await panel.choose("Store", "Amazon");
+  await panel.click("Café Racer");
+  planError = "Exit the game before uninstalling it.";
+  await panel.click("Uninstall");
+  const dialog = await mountElement(t, modals[0]);
+  assert.match(dialog.content(), /Exit the game/);
+  assert.ok(!dialog.labels().includes("Uninstall"));
+  planError = undefined;
+  await dialog.click("Retry");
+  await dialog.click("Uninstall");
+  assert.deepEqual(uninstalls, [["nile:123", "remove-1"]]);
 });
 
 test("retry uses the additional space estimate only on the original drive", async (t) => {
