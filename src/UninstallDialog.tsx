@@ -1,8 +1,19 @@
-import { DialogBody, DialogButton, DialogHeader, ModalRoot } from "@decky/ui";
+import {
+  DialogBody,
+  DialogButton,
+  DialogButtonPrimary,
+  DialogHeader,
+  ModalRoot,
+} from "@decky/ui";
 import { useEffect, useState } from "react";
 import { api, type UninstallPlan } from "./api";
 import { activeDownload, refreshDownload, trackDownload } from "./downloads";
-import { DownloadRow } from "./InstallDialog";
+import {
+  actionButton,
+  alertStyle,
+  DialogActions,
+  DownloadRow,
+} from "./InstallDialog";
 import { openDialog } from "./modal";
 import { getSession, sessionSignal } from "./session";
 import { heroicKeyOf, openHeroicLauncher, type Game, type Host } from "./steam";
@@ -92,6 +103,8 @@ function UninstallDialog({
   const cancel = () => {
     if (!busy) close();
   };
+  // Retry is the main action only when there is nothing to uninstall yet.
+  const RetryButton = plan ? DialogButton : DialogButtonPrimary;
 
   return (
     <ModalRoot
@@ -126,7 +139,7 @@ function UninstallDialog({
                     fontSize: 13,
                     color: "#b7cddd",
                     overflowWrap: "anywhere",
-                    marginBottom: 12,
+                    marginTop: 8,
                   }}
                 >
                   {plan.path}
@@ -134,33 +147,48 @@ function UninstallDialog({
                     Keeps the Wine prefix, Heroic settings and Steam shortcut.
                   </div>
                 </div>
-                <DialogButton disabled={busy} onClick={uninstall}>
-                  {busy ? "Starting…" : "Uninstall"}
-                </DialogButton>
               </>
             )}
             {error && (
-              <>
-                <div role="alert" style={{ color: "#ffce91" }}>
-                  {error}
-                </div>
-                <DialogButton
-                  disabled={busy}
-                  onClick={() => setAttempt(attempt + 1)}
-                >
-                  Retry
-                </DialogButton>
-                <DialogButton disabled={busy} onClick={openHeroic}>
-                  Open Heroic instead
-                </DialogButton>
-              </>
+              <div role="alert" style={alertStyle}>
+                {error}
+              </div>
             )}
           </>
         )}
-        <DialogButton disabled={busy} onClick={cancel}>
+      </DialogBody>
+      <DialogActions>
+        {!monitoring && plan && (
+          <DialogButtonPrimary
+            style={actionButton}
+            disabled={busy}
+            onClick={uninstall}
+          >
+            {busy ? "Starting…" : "Uninstall"}
+          </DialogButtonPrimary>
+        )}
+        {!monitoring && error && (
+          <RetryButton
+            style={actionButton}
+            disabled={busy}
+            onClick={() => setAttempt(attempt + 1)}
+          >
+            Retry
+          </RetryButton>
+        )}
+        {!monitoring && error && (
+          <DialogButton
+            style={actionButton}
+            disabled={busy}
+            onClick={openHeroic}
+          >
+            Open Heroic instead
+          </DialogButton>
+        )}
+        <DialogButton style={actionButton} disabled={busy} onClick={cancel}>
           {monitoring ? "Close" : "Cancel"}
         </DialogButton>
-      </DialogBody>
+      </DialogActions>
     </ModalRoot>
   );
 }
