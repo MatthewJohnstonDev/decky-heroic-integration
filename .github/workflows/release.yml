@@ -53,15 +53,15 @@ jobs:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: test "$TAG" = "v$(node -p "require('./package.json').version")"
 
-      - name: Build, package and test plugin
-        run: npm test
+      - name: Check (typecheck, build, package, verify ZIP, tests)
+        run: npm run check
 
       - name: Upload plugin ZIP artifact
         uses: actions/upload-artifact@v4
         with:
           name: decky-heroic-integration
           if-no-files-found: error
-          path: decky-heroic-integration.zip
+          path: build/decky-heroic-integration.zip
           retention-days: 7
 
   release:

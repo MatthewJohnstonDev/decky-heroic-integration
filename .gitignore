@@ -3,3 +3,5 @@ dist/
 __pycache__/
 *.zip
 /test_builds/
+build/
+test-builds/

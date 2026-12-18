@@ -4,9 +4,12 @@
   "type": "module",
   "license": "MIT",
   "scripts": {
-    "build": "tsc --noEmit && rollup -c",
-    "test": "npm run bundle && python3 -m unittest discover -s tests && node --experimental-strip-types --test tests/*.mjs",
-    "bundle": "npm run build && python3 bundle.py",
+    "build": "rollup -c",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && decky-kit package && python3 -m unittest discover -s tests && node --experimental-strip-types --test tests/*.mjs",
+    "package": "decky-kit package",
+    "check": "decky-kit check",
+    "deploy": "decky-kit deploy",
     "check:steam": "python3 scripts/check_steam.py"
   },
   "devDependencies": {
@@ -15,11 +18,18 @@
     "@decky/ui": "^5.0.4",
     "@types/react": "19.1.1",
     "@types/react-dom": "19.1.1",
+    "decky-plugin-kit": "github:MatthewJohnstonDev/decky-plugin-kit#v0.1.0",
     "prettier": "^3.4.0",
-    "react": "^18.3.1",
-    "react-test-renderer": "^18.3.1",
+    "react": "19.1.1",
+    "react-test-renderer": "19.1.1",
     "rollup": "^4.53.3",
     "tslib": "^2.7.0",
     "typescript": "^5.9.3"
+  },
+  "decky": {
+    "include": [
+      "MAINTENANCE.md"
+    ],
+    "strict": true
   }
 }

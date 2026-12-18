@@ -377,7 +377,7 @@ const bundleInfo = JSON.parse(
   execFileSync("python3", [
     "-c",
     `import json, zipfile
-with zipfile.ZipFile("decky-heroic-integration.zip") as z:
+with zipfile.ZipFile("build/decky-heroic-integration.zip") as z:
  assert z.testzip() is None
  names = z.namelist()
  js = z.read("decky-heroic-integration/dist/index.js").decode()
