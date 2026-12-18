@@ -18,7 +18,7 @@
     "@decky/ui": "^5.0.4",
     "@types/react": "19.1.1",
     "@types/react-dom": "19.1.1",
-    "decky-plugin-kit": "file:../decky-plugin-kit",
+    "decky-plugin-kit": "github:MatthewJohnstonDev/decky-plugin-kit#v0.1.0",
     "prettier": "^3.4.0",
     "react": "19.1.1",
     "react-test-renderer": "19.1.1",
