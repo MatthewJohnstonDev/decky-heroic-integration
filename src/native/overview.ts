@@ -1,11 +1,17 @@
 import type { Game, SteamMetadataSummary } from "../types";
-import type { OverviewLike, ClientDataLike } from "./host";
-import { findOwnerWithDescriptor } from "./patch.ts";
+import type {
+  AppMapLike,
+  OverviewLike,
+  ClientDataLike,
+  NativeSteamHost,
+} from "./host";
+import { findOwnerWithDescriptor, optionalHostObject } from "./patch.ts";
 import {
   steamPlatformEnabled,
   injectionEnabled,
   shortcutToGame,
   shortcutToSummary,
+  emitDiag,
 } from "./registry.ts";
 
 const FEATURE_TO_STORE_CATEGORY: Record<string, number> = {
@@ -36,6 +42,8 @@ function computeSteamReviewScore(percent: number, total: number): number {
 }
 
 // Steam EDisplayStatus values from @decky/ui
+const DISPLAY_STATUS_LAUNCHING = 1;
+const DISPLAY_STATUS_RUNNING = 4;
 const DISPLAY_STATUS_READY_TO_INSTALL = 9;
 const DISPLAY_STATUS_READY_TO_LAUNCH = 11;
 const APP_TYPE_STEAM_GAME = 1;
@@ -55,6 +63,8 @@ type SavedOverviewState = {
   gameId: () => unknown;
   savedProps: Map<object, Map<string, SavedProp>>;
   touched: Map<object, Set<string>>;
+  // Set when a patch or restore wrote a value since the last pass.
+  changed: boolean;
 };
 
 const patchedOverviews = new Map<number, SavedOverviewState>();
@@ -100,6 +110,7 @@ function safePatchProp(
     } else {
       target[prop] = value;
     }
+    state.changed = true;
     if (!saved) {
       saved = {
         target,
@@ -124,14 +135,16 @@ function safePatchProp(
   }
 }
 
-function restoreSavedProp(entry: SavedProp): void {
+function restoreSavedProp(entry: SavedProp): boolean {
   const { target, prop, created, original, applied } = entry;
   try {
-    if (!Object.is(target[prop], applied)) return;
+    if (!Object.is(target[prop], applied)) return false;
     if (created) delete target[prop];
     else target[prop] = original;
+    return true;
   } catch {
     // Steam may already have replaced or frozen this object.
+    return false;
   }
 }
 
@@ -155,22 +168,130 @@ function collectClientDataRefs(ov: OverviewLike): ClientDataLike[] {
   return Array.from(refs);
 }
 
-function restoreOverview(state: SavedOverviewState): void {
+function restoreOverview(state: SavedOverviewState): boolean {
   const entries: SavedProp[] = [];
   for (const props of state.savedProps.values()) {
     for (const entry of props.values()) entries.push(entry);
   }
+  let changed = false;
   for (let i = entries.length - 1; i >= 0; i--) {
-    restoreSavedProp(entries[i]);
+    if (restoreSavedProp(entries[i])) changed = true;
   }
   state.savedProps.clear();
+  return changed;
+}
+
+// Steam builds most overviews as plain objects. MobX tracks only which object
+// appStore.m_mapApps holds for each app ID, so a library tile ignores edits
+// made in place until it remounts. After changing a rendered value, publish a
+// copy, as Steam does after a custom sort name change.
+let republishHost: NativeSteamHost | null = null;
+const pendingRepublish = new Map<number, OverviewLike>();
+let republishTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function bindOverviewHost(host: NativeSteamHost | null): void {
+  republishHost = host;
+  if (republishTimer) clearTimeout(republishTimer);
+  republishTimer = null;
+  pendingRepublish.clear();
+}
+
+// Collection getters call in here while MobX derives a value. Defer the map
+// write so it never runs inside a derivation or a React render.
+function queueRepublish(ov: OverviewLike): void {
+  if (!republishHost) return;
+  pendingRepublish.set(ov.appid, ov);
+  republishTimer ??= setTimeout(flushRepublish, 0);
+}
+
+function appMap(): AppMapLike | null {
+  try {
+    const map = optionalHostObject(() => republishHost?.appStore)?.m_mapApps;
+    return typeof map?.get === "function" && typeof map.set === "function"
+      ? map
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+// Observable overviews already report changes. Steam tracks the active game
+// through Launching and Running, so leave that object in place until it stops.
+function canRepublish(ov: OverviewLike): boolean {
+  try {
+    if (typeof ov.BHasObservables !== "function" || ov.BHasObservables())
+      return false;
+    return !collectClientDataRefs(ov).some(
+      (cd) =>
+        cd.display_status === DISPLAY_STATUS_LAUNCHING ||
+        cd.display_status === DISPLAY_STATUS_RUNNING,
+    );
+  } catch {
+    return false;
+  }
+}
+
+function copyOverview(ov: OverviewLike): OverviewLike | null {
+  try {
+    const Overview = Object.getPrototypeOf(ov)?.constructor;
+    if (typeof Overview !== "function") return null;
+    const copy = Object.assign(new Overview(), ov) as OverviewLike;
+    return copy.appid === ov.appid ? copy : null;
+  } catch {
+    return null;
+  }
+}
+
+function repatch(ov: OverviewLike): void {
+  const game = injectionEnabled ? shortcutToGame.get(ov.appid) : undefined;
+  if (game) patchOverview(ov, game, shortcutToSummary.get(ov.appid));
+}
+
+function flushRepublish(): void {
+  if (republishTimer) clearTimeout(republishTimer);
+  republishTimer = null;
+  const queued = Array.from(pendingRepublish.values());
+  pendingRepublish.clear();
+  const map = appMap();
+  if (!map) return;
+  const replaced = new Map<OverviewLike, OverviewLike>();
+  for (const ov of queued) {
+    try {
+      if (map.get(ov.appid) !== ov || !canRepublish(ov)) continue;
+      // Copy Steam's own values so a later restore puts back the right ones.
+      const state = patchedOverviews.get(ov.appid);
+      if (state?.overview === ov) restoreOverview(state);
+      const copy = copyOverview(ov);
+      repatch(copy ?? ov);
+      if (copy) replaced.set(ov, copy);
+    } catch {
+      emitDiag("Steam library tile refresh unavailable");
+    }
+  }
+  if (!replaced.size) return;
+  const entries = Array.from(replaced, ([ov, copy]): [number, unknown] => [
+    ov.appid,
+    copy,
+  ]);
+  try {
+    // merge() runs every set in one MobX transaction.
+    if (typeof map.merge === "function") map.merge(entries);
+    else for (const [appid, copy] of entries) map.set(appid, copy);
+  } catch {
+    emitDiag("Steam library tile refresh failed");
+    for (const ov of replaced.keys()) {
+      if (map.get(ov.appid) === ov) repatch(ov);
+    }
+  }
 }
 
 export function restoreAllPatchedOverviews(): void {
   for (const state of patchedOverviews.values()) {
-    restoreOverview(state);
+    if (restoreOverview(state)) queueRepublish(state.overview);
   }
   patchedOverviews.clear();
+  // Teardown: refresh the tiles now rather than from a timer after unload.
+  flushRepublish();
 }
 
 export function applyOverviewState(
@@ -178,6 +299,15 @@ export function applyOverviewState(
   game: Game,
   summary: SteamMetadataSummary | undefined,
 ): void {
+  if (patchOverview(ov, game, summary)) queueRepublish(ov);
+}
+
+// Returns true if any value on the overview or its client data changed.
+function patchOverview(
+  ov: OverviewLike,
+  game: Game,
+  summary: SteamMetadataSummary | undefined,
+): boolean {
   let state = patchedOverviews.get(ov.appid);
   if (!state || state.overview !== ov) {
     if (state) restoreOverview(state);
@@ -186,10 +316,12 @@ export function applyOverviewState(
       gameId: () => ov.m_gameid,
       savedProps: new Map(),
       touched: new Map(),
+      changed: false,
     };
     patchedOverviews.set(ov.appid, state);
   }
 
+  state.changed = false;
   state.touched.clear();
   safePatchProp(state, ov, "__dhiHeroicShortcut", true);
 
@@ -345,18 +477,19 @@ export function applyOverviewState(
     const touchedProps = state.touched.get(target);
     for (const [prop, saved] of props) {
       if (!touchedProps?.has(prop)) {
-        restoreSavedProp(saved);
+        if (restoreSavedProp(saved)) state.changed = true;
         props.delete(prop);
       }
     }
     if (!props.size) state.savedProps.delete(target);
   }
+  return state.changed;
 }
 
 export function restoreMissingOverviews() {
   for (const [sid, state] of patchedOverviews) {
     if (!shortcutToGame.has(sid)) {
-      restoreOverview(state);
+      if (restoreOverview(state)) queueRepublish(state.overview);
       patchedOverviews.delete(sid);
     }
   }

@@ -11,6 +11,7 @@ import {
 } from "./patch.ts";
 import {
   applyOverviewState,
+  bindOverviewHost,
   restoreAllPatchedOverviews,
   restoreMissingOverviews,
   selfHealOverview,
@@ -324,6 +325,7 @@ export function installNativeCollectionPatch(
   host: NativeSteamHost,
 ): () => void {
   let active = true;
+  bindOverviewHost(host);
   const cleanups: (() => void)[] = [];
   const patched = new WeakMap<object, Set<string>>();
   function patchCollection(col: CollectionLike, prop: string) {
@@ -418,6 +420,7 @@ export function installNativeCollectionPatch(
       }
     }
     restoreAllPatchedOverviews();
+    bindOverviewHost(null);
     syncMobxCollections(host);
   };
 }

@@ -1094,3 +1094,133 @@ test("store link reverse cleanup, inherited setters, silently ignored writes and
   removeInherited();
   assert.equal(stored, originalNavigate);
 });
+
+test("install state reaches mounted library tiles through Steam's app map", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  // Shaped like Steam's plain overview: status getters read client data,
+  // and MobX only sees which object the shallow map holds for an ID.
+  class Overview {
+    BHasObservables() { return false; }
+    get most_available_per_client_data() { return this.per_client_data[0]; }
+    get local_per_client_data() { return this.per_client_data.find((c) => c.clientid === "0"); }
+    get display_status() { return this.most_available_per_client_data.display_status; }
+    get installed() { return this.most_available_per_client_data.installed; }
+  }
+  const id = 3529948781;
+  const steamOverview = () => Object.assign(new Overview(), {
+    appid: id, app_type: 0x40000000, m_gameid: "15161014570983620608",
+    per_client_data: [{ clientid: "0", display_status: 11, installed: true }],
+  });
+  const merges = [];
+  class AppMap extends Map {
+    merge(entries) {
+      merges.push(entries.map(([appid]) => appid));
+      for (const [appid, ov] of entries) this.set(appid, ov);
+      return this;
+    }
+  }
+  const map = new AppMap([[id, steamOverview()]]);
+  const host = { appStore: { m_mapApps: map, GetAppOverviewByAppID: (appid) => map.get(appid) ?? null } };
+  const cleanup = installNativeCollectionPatch(host);
+  t.after(cleanup);
+  const key = "legendary:Test";
+  const sync = (installed, enabled = true) =>
+    updateNativeLibraryRegistry([{ ...game, installed }], {}, { [key]: id }, enabled, host);
+  const assertSteamValues = (ov) => {
+    assert.ok(ov instanceof Overview);
+    assert.equal(ov.app_type, 0x40000000);
+    assert.equal(ov.display_status, 11);
+    assert.equal(ov.installed, true);
+    for (const prop of ["__dhiHeroicShortcut", "installed", "BIsShortcut", "GetGameID"])
+      assert.equal(Object.hasOwn(ov, prop), false, prop);
+  };
+
+  const original = map.get(id);
+  sync(false);
+  assert.equal(map.get(id), original, "the map write waits until Steam is idle");
+  t.mock.timers.tick(1);
+  const uninstalled = map.get(id);
+  assert.notEqual(uninstalled, original);
+  assert.ok(uninstalled instanceof Overview);
+  assert.equal(uninstalled.display_status, 9);
+  assert.equal(uninstalled.installed, false);
+  assert.equal(uninstalled.app_type, 1);
+  assert.equal(uninstalled.GetGameID(), "15161014570983620608");
+  assert.equal(original.app_type, 0x40000000, "the replaced object is restored");
+  assert.equal(Object.hasOwn(original, "__dhiHeroicShortcut"), false);
+
+  sync(false);
+  t.mock.timers.tick(1);
+  assert.equal(map.get(id), uninstalled, "an unchanged state keeps the same object");
+  assert.equal(merges.length, 1);
+
+  sync(true);
+  t.mock.timers.tick(1);
+  const installed = map.get(id);
+  assert.notEqual(installed, uninstalled);
+  assert.equal(installed.display_status, 11);
+  assert.equal(installed.installed, true);
+
+  // Steam tracks the active game by its object during Launching and Running.
+  installed.per_client_data[0].display_status = 4;
+  sync(false);
+  t.mock.timers.tick(1);
+  assert.equal(map.get(id), installed);
+  installed.per_client_data[0].display_status = 11;
+
+  // Steam replaced the object before the timer fired. Never put back the old one.
+  sync(true);
+  const fresh = steamOverview();
+  map.set(id, fresh);
+  t.mock.timers.tick(1);
+  assert.equal(map.get(id), fresh);
+
+  // An observable overview reports its own changes.
+  fresh.BHasObservables = () => true;
+  sync(false);
+  t.mock.timers.tick(1);
+  assert.equal(map.get(id), fresh);
+  assert.equal(fresh.display_status, 9);
+  delete fresh.BHasObservables;
+  sync(true);
+  sync(false);
+  t.mock.timers.tick(1);
+  assert.notEqual(map.get(id), fresh);
+
+  // Turning injection off publishes Steam's own values, not the patched copy.
+  sync(false, false);
+  t.mock.timers.tick(1);
+  assertSteamValues(map.get(id));
+
+  // Unloading the plugin refreshes the tiles at once.
+  sync(false);
+  t.mock.timers.tick(1);
+  assert.equal(map.get(id).display_status, 9);
+  cleanup();
+  assertSteamValues(map.get(id));
+});
+
+test("library tiles keep the patched object when Steam's app map is missing or refuses a write", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const client = { clientid: "0", display_status: 11, installed: true };
+  const app = { appid: 101, app_type: 0x40000000, per_client_data: [client],
+    local_per_client_data: client, BHasObservables: () => false };
+  const map = new Map([[101, app]]);
+  map.set = function (appid, value) {
+    if (value !== app) throw new Error("frozen");
+    return Map.prototype.set.call(this, appid, value);
+  };
+  for (const appStore of [{ GetAppOverviewByAppID: () => app },
+                          { m_mapApps: map, GetAppOverviewByAppID: () => app }]) {
+    const host = { appStore };
+    const cleanup = installNativeCollectionPatch(host);
+    updateNativeLibraryRegistry([{ ...game, installed: false }], {}, { "legendary:Test": 101 }, true, host);
+    t.mock.timers.tick(1);
+    assert.equal(map.get(101), app);
+    assert.equal(client.display_status, 9, "the in-place patch stays");
+    assert.equal(app.app_type, 1);
+    cleanup();
+    assert.equal(client.display_status, 11);
+    assert.equal(app.app_type, 0x40000000);
+  }
+});
