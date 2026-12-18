@@ -21,6 +21,7 @@ import {
   type NativeSteamHost,
 } from "./nativeSteam";
 import { HEROIC_LIBRARY_ROUTE } from "./types";
+import { autoBackupCollections } from "./backupActions";
 
 const host = window as unknown as NativeSteamHost;
 
@@ -70,6 +71,14 @@ export default definePlugin(() => {
   // Hydrate Heroic library + scan existing Steam shortcuts on boot so native
   // Steam All Games / Installed & Game Pages work immediately without opening QAM.
   void refreshLibrarySession(host);
+
+  // Give Steam time to load collections from local storage before taking an
+  // automatic backup. Nothing is written if assignments are unchanged.
+  const backupTimer = setTimeout(
+    () => void autoBackupCollections(host),
+    90_000,
+  );
+  cleanups.push(() => clearTimeout(backupTimer));
 
   return {
     name: "Heroic Integration",

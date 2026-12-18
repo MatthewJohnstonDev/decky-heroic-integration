@@ -12,6 +12,8 @@ CHECKS = {
     "Library ownership": ("BIsOwned/subscribed_to", "BIsBorrowed/owner_account_id", "display_name"),
     "Collections": ("collectionStore", "allGamesCollection", "localGamesCollection", "local-install",
                     "UpdateAllApps", "GetAppOverviewByAppID", "RegisterForAppOverviewChanges"),
+    "Collection backups": ("userCollections", "GetUserCollectionsByName", "NewUnsavedCollection",
+                           "AsDragDropCollection", "SetAppsAsFavorite", "SetAppsAsHidden"),
     "Store links": ("BuildStoreAppURL", "BuildStoreAppDlcURL"),
     "Install handoff": ("InstallApp", "ResetInstallState", "CancelRequestedInstall", "OpenInstallWizard",
                         "OpenUninstallWizard"),

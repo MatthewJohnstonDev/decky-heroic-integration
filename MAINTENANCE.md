@@ -33,6 +33,7 @@
 | `native/hooks.ts`, `native/patch.ts` | Store URLs, descriptions, associations, install actions and return to game | Forward unrelated calls once. Skip unavailable methods. A later plugin's wrapper survives teardown. |
 | `NativeGameInfo.tsx` | App-page route, compatibility details, ProtonDB and HLTB rows | Keep the original page when the expected React structure is absent. Only adapt existing companion widgets. |
 | `install.ts` | Install manager and optional Steam wizard, Heroic queue and manifest polling | Reverify the shortcut before confirmation. `RunGame` is reserved for the explicit Heroic fallback. Quick Access can install without the native hook. |
+| `collectionBackup.ts`, `py_modules/backups.py` | User collections, Favorites and Hidden through `collectionStore` | Restore only adds. Look up a collection by ID, then name, before creating one: `SaveCollection` deletes a same-named collection when saving a new one. Dynamic collections back up hand-added games only. |
 | `native/downloadsPage.tsx` | Decky route patch on `/library/downloads` | Mount an independent transfer row. Never queue a shortcut as a Steam depot update. If the route changes, use Quick Access. |
 
 ## After Heroic updates

@@ -1,7 +1,7 @@
 # decky-heroic-integration
 Seamlessly integrate Heroic Games Launcher into Steam Gaming Mode, with native library browsing, enriched game metadata and unified game management. Make games owned through Epic, GOG and Amazon feel like native Steam games, whilst retaining Heroic as the underlying launcher and source of truth.
 
-## Alpha 4
+## Alpha 5
 
 This is a testing build. Native library integration and background installs
 are new and experimental. It targets Decky Loader 4.0.0. Steam client updates can change
@@ -10,6 +10,7 @@ for the compatibility check, module map and Gaming Mode test steps.
 
 - **Heroic library**: Reads Epic, GOG and Amazon caches from Heroic Flatpak (or native config fallback). Store sign-in stays with Heroic. The plugin does not read storefront credentials or tokens.
 - **Background install and uninstall (experimental)**: Uses Heroic Flatpak's bundled Legendary, Nile and GOGDL tools. Select storage and track progress in Gaming Mode. GOG registration also updates Heroic's install list as described below.
+- **Collection backups**: Save and restore the Steam collections, Favorites and Hidden state of synced games. Steam keeps these on the device only. See [Back up your collections](#back-up-your-collections).
 - **Native Steam Library (test build)**
   Synced games appear in All Games. Installed follows Heroic’s install manifests.
   Steam’s Game Info uses the matched release for its Store Page and native
@@ -30,7 +31,7 @@ for the compatibility check, module map and Gaming Mode test steps.
 - **Read-only interoperability bridge**:
   - Exposes a frozen, non-invasive `window.__HEROIC_INTEGRATION__` API (`version: 1`) with `getSteamAppIdForShortcut(shortcutId)`, `getEntryForShortcut(shortcutId)`, `getAllShortcutMappings()`, and `subscribe(listener)` so companion Decky plugins can optionally look up Steam catalogue IDs for Heroic shortcuts without conflicting UI patches.
 
-[Download the Alpha 4 plugin ZIP](https://github.com/MatthewJohnstonDev/decky-heroic-integration/releases/download/v0.1.0-alpha.4/decky-heroic-integration.zip)
+[Download the Alpha 5 plugin ZIP](https://github.com/MatthewJohnstonDev/decky-heroic-integration/releases/download/v0.1.0-alpha.5/decky-heroic-integration.zip)
 or [check all releases](https://github.com/MatthewJohnstonDev/decky-heroic-integration/releases)
 for newer builds. GitHub's `latest` link skips prereleases. In **Assets**, choose
 `decky-heroic-integration.zip` and leave it zipped for Decky. The automatic
@@ -114,6 +115,26 @@ Access. Check which copy will stay and confirm each removal. Only plugin-managed
 shortcuts with a matching Steam AppID are eligible. Removing a shortcut leaves
 the game files in place.
 
+### Back up your collections
+
+Steam stores the collections a non-Steam shortcut belongs to on the device
+only. They don't sync with your Steam account and are lost when a shortcut is
+removed. In Quick Access, choose **Back Up Collections** to save each synced
+game's collections, Favorites and Hidden state to
+`~/Documents/Heroic Collection Backups`.
+
+The plugin also takes an automatic backup shortly after Steam starts and
+before removing any shortcuts. It writes a new file only when something
+changed and keeps the ten most recent automatic backups. Manual backups are
+never deleted.
+
+Choose **Restore Collections…** to pick a backup, or **Choose a file…** for one
+stored elsewhere. Games are matched by their Heroic store copy, so restoring
+works after a shortcut is recreated, on another device or after reinstalling
+SteamOS. Restoring only adds games to collections and creates collections
+that no longer exist. Games without a Steam shortcut are skipped, so sync
+them first and restore again.
+
 ### Try one installed game
 
 1. On a Steam Deck or SteamOS PC with Decky Loader, launch a game from the
@@ -171,6 +192,6 @@ Flatpak launch, overlay, native cards and restart persistence need device testin
 ## Releases
 
 Push an annotated tag matching the package version (for example,
-`v0.1.0-alpha.4`) to build, test and publish the ZIP. The tag message becomes
+`v0.1.0-alpha.5`) to build, test and publish the ZIP. The tag message becomes
 the release notes. Versions with a hyphen are marked as prereleases. The
 manual workflow accepts an existing tag to rebuild its asset.

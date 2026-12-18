@@ -1,4 +1,8 @@
-import { useQuickAccessVisible } from "@decky/api";
+import {
+  openFilePicker,
+  useQuickAccessVisible,
+  type FileSelectionType,
+} from "@decky/api";
 import {
   hasNativeInstallHandoff,
   returnToRunningApp,
@@ -6,7 +10,14 @@ import {
 } from "./nativeSteam";
 import { DownloadRow, showInstaller } from "./InstallDialog";
 import { showUninstaller } from "./UninstallDialog";
-import { api } from "./api";
+import { api, type BackupSummary } from "./api";
+import {
+  autoBackupCollections,
+  backupCollections,
+  formatBackupDate,
+  listCollectionBackups,
+  restoreCollections,
+} from "./backupActions";
 import {
   ButtonItem,
   Navigation,
@@ -54,6 +65,14 @@ function Library({ host }: { host: Host }) {
   const effectiveBusy = busy || Boolean(activeSync);
   const [duplicates, setDuplicates] = useState<DuplicateShortcut[]>();
   const [confirm, setConfirm] = useState<DuplicateShortcut>();
+  const [backups, setBackups] = useState<{
+    directory: string;
+    backups: BackupSummary[];
+  }>();
+  const [restoreTarget, setRestoreTarget] = useState<{
+    path: string;
+    label: string;
+  }>();
 
   async function refresh() {
     setBusy(true);
@@ -153,6 +172,8 @@ function Library({ host }: { host: Host }) {
     setBusy(true);
     status("");
     try {
+      // Steam forgets a shortcut's collections when it is removed.
+      await autoBackupCollections(host);
       const res = await removeManagedHeroicShortcuts(host, scope);
       status(
         `Removed ${res.removed} plugin-managed shortcut${res.removed === 1 ? "" : "s"}. ${res.failed ? res.failed + " skipped or failed." : "Pre-existing shortcuts were left untouched."}`,
@@ -186,6 +207,7 @@ function Library({ host }: { host: Host }) {
   async function removeDuplicate(item: DuplicateShortcut) {
     setBusy(true);
     try {
+      await autoBackupCollections(host);
       const removed = await removeDuplicateShortcut(host, item);
       status(
         removed
@@ -198,6 +220,64 @@ function Library({ host }: { host: Host }) {
       status("Could not confirm removal. Refresh the library.");
     } finally {
       setConfirm(undefined);
+      setBusy(false);
+    }
+  }
+
+  async function runBackup() {
+    setBusy(true);
+    status("");
+    try {
+      status(await backupCollections(host));
+    } catch {
+      status("Could not save the collection backup.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function openRestore() {
+    setBusy(true);
+    status("");
+    try {
+      setBackups(await listCollectionBackups());
+    } catch (e) {
+      status(e instanceof Error ? e.message : "Could not list backups.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function pickBackupFile() {
+    try {
+      const picked = await openFilePicker(
+        0 as FileSelectionType,
+        backups?.directory || "/home/deck",
+        true,
+        true,
+        undefined,
+        ["json"],
+      );
+      if (picked?.realpath)
+        setRestoreTarget({
+          path: picked.realpath,
+          label: picked.realpath.split("/").pop() || picked.realpath,
+        });
+    } catch {
+      // Closing the picker rejects; nothing to do.
+    }
+  }
+
+  async function runRestore(path: string) {
+    setBusy(true);
+    status("Restoring collections…");
+    try {
+      status(await restoreCollections(host, path));
+    } catch {
+      status("Could not restore the collection backup.");
+    } finally {
+      setRestoreTarget(undefined);
+      setBackups(undefined);
       setBusy(false);
     }
   }
@@ -310,6 +390,53 @@ function Library({ host }: { host: Host }) {
   const managedCount = managedGames(session, "all").length;
   const managedUninstalledCount = managedGames(session, "uninstalled").length;
 
+  if (backups) {
+    return (
+      <PanelSection title="Restore Collections">
+        {restoreTarget ? (
+          <>
+            <PanelSectionRow>
+              Restore collections from {restoreTarget.label}? Games are added
+              back to their saved collections, Favorites and Hidden. Nothing is
+              removed from a collection, and missing collections are created.
+            </PanelSectionRow>
+            {button("Cancel", () => setRestoreTarget(undefined))}
+            {button("Restore", () => void runRestore(restoreTarget.path))}
+          </>
+        ) : (
+          <>
+            <PanelSectionRow>
+              <div style={{ fontSize: 12, color: "#b7cddd", lineHeight: 1.45 }}>
+                {backups.backups.length
+                  ? "Choose a backup. Games are matched by their Heroic store copy, so restoring works after shortcuts are recreated."
+                  : "No backups yet."}{" "}
+                Backups are saved in {backups.directory}.
+              </div>
+            </PanelSectionRow>
+            <div aria-live="polite">{message}</div>
+            {backups.backups.map((b) => {
+              const label = `${formatBackupDate(b.createdAt)}${b.automatic ? " (automatic)" : ""}`;
+              return (
+                <PanelSectionRow key={b.name}>
+                  <ButtonItem
+                    layout="below"
+                    disabled={effectiveBusy}
+                    description={`${b.games} ${b.games === 1 ? "game" : "games"} · ${b.collections} ${b.collections === 1 ? "collection" : "collections"}`}
+                    onClick={() => setRestoreTarget({ path: b.path, label })}
+                  >
+                    {label}
+                  </ButtonItem>
+                </PanelSectionRow>
+              );
+            })}
+            {button("Choose a file…", () => void pickBackupFile())}
+            {button("Back to library", () => setBackups(undefined))}
+          </>
+        )}
+      </PanelSection>
+    );
+  }
+
   if (duplicates) {
     return (
       <PanelSection title="Review Duplicate Shortcuts">
@@ -390,7 +517,9 @@ function Library({ host }: { host: Host }) {
               label="Set Platform Metadata to Steam"
               description="Marks synced Heroic games as Steam platform with accurate Installed/Uninstalled state (works with TabMaster)."
               checked={session.settings.treatAsSteamPlatform}
-              disabled={effectiveBusy || !session.settings.injectIntoNativeLibrary}
+              disabled={
+                effectiveBusy || !session.settings.injectIntoNativeLibrary
+              }
               onChange={(v) => void toggleSteamPlatform(v)}
             />
           </PanelSectionRow>
@@ -460,6 +589,22 @@ function Library({ host }: { host: Host }) {
                   `Remove All Plugin-Synced (${managedCount})`,
                   () => void runCleanup("all"),
                 )}
+            </>
+          )}
+
+          {syncedCount > 0 && !syncProgress && (
+            <>
+              <PanelSectionRow>
+                <div
+                  style={{ fontSize: 12, color: "#b7cddd", lineHeight: 1.45 }}
+                >
+                  Steam keeps non-Steam collections on this device only. Back
+                  them up to restore them after a reinstall or re-sync.
+                  Automatic backups are kept when they change.
+                </div>
+              </PanelSectionRow>
+              {button("Back Up Collections", () => void runBackup())}
+              {button("Restore Collections…", () => void openRestore())}
             </>
           )}
 

@@ -38,6 +38,7 @@ from py_modules.metadata import (  # noqa: E402
 )
 from py_modules.storage import Storage  # noqa: E402
 from py_modules.downloads import Downloads  # noqa: E402
+from py_modules.backups import CollectionBackups  # noqa: E402
 
 CACHE = FLATPAK_CACHE
 HEROIC_KEY_RE = re.compile(r"^(legendary|gog|nile):[A-Za-z0-9_.-]{1,200}$")
@@ -569,6 +570,25 @@ class Plugin:
 
     async def get_interop_mappings(self):
         return await asyncio.to_thread(self._get_interop_mappings_sync)
+
+    def _backups(self) -> CollectionBackups:
+        return CollectionBackups(_resolve_user_home())
+
+    async def _backup_call(self, fn, *args):
+        try:
+            return await asyncio.to_thread(fn, *args)
+        except (OSError, ValueError) as exc:
+            self._log("warning", f"Collection backup failed: {exc}")
+            return {"error": str(exc) if isinstance(exc, ValueError) else "Could not access the backup folder"}
+
+    async def save_collection_backup(self, payload: Dict[str, Any], automatic: bool = False):
+        return await self._backup_call(self._backups().save, payload, automatic is True)
+
+    async def list_collection_backups(self):
+        return await self._backup_call(self._backups().list)
+
+    async def read_collection_backup(self, location: str):
+        return await self._backup_call(self._backups().read, location)
 
     async def clear_metadata_cache(self):
         await asyncio.to_thread(self._get_storage().clear_caches)

@@ -10,6 +10,7 @@ import {
   type PluginSettings,
   type SteamMetadata,
 } from "./types";
+import type { CollectionBackup } from "./collectionBackup";
 
 const rpcCache = new Map<string, (...args: unknown[]) => Promise<unknown>>();
 
@@ -67,7 +68,31 @@ export type Download = {
   message: string;
 };
 
+export type BackupSummary = {
+  name: string;
+  path: string;
+  createdAt: string;
+  automatic: boolean;
+  games: number;
+  collections: number;
+};
+
+type Failure = { error: string };
+
 export const api = {
+  saveCollectionBackup: (backup: CollectionBackup, automatic = false) =>
+    getRpc<
+      [CollectionBackup, boolean],
+      (BackupSummary & { skipped: false }) | { skipped: true } | Failure
+    >("save_collection_backup")(backup, automatic),
+  listCollectionBackups: () =>
+    getRpc<[], { directory: string; backups: BackupSummary[] } | Failure>(
+      "list_collection_backups",
+    )(),
+  readCollectionBackup: (location: string) =>
+    getRpc<[string], (BackupSummary & { backup: CollectionBackup }) | Failure>(
+      "read_collection_backup",
+    )(location),
   prepareInstall: (key: string) =>
     getRpc<[string], InstallPlan | { error: string }>("prepare_install")(key),
   startInstall: (key: string, token: string, drive: string) =>
