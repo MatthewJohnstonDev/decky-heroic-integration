@@ -20,8 +20,8 @@
     "@types/react-dom": "19.1.1",
     "decky-plugin-kit": "file:../decky-plugin-kit",
     "prettier": "^3.4.0",
-    "react": "^18.3.1",
-    "react-test-renderer": "^18.3.1",
+    "react": "19.1.1",
+    "react-test-renderer": "19.1.1",
     "rollup": "^4.53.3",
     "tslib": "^2.7.0",
     "typescript": "^5.9.3"
