@@ -166,9 +166,11 @@ them first and restore again.
 
 ### Build and test
 
-Use Node 24, npm and Python 3.10+. Run `npm ci` then `npm test` to build the ZIP and run
-the Python, shortcut and packaged React panel tests. Use `npm run bundle`
-for a build only.
+Use Node 24, npm and Python 3.10+. Run `npm ci` then `npm run check`. It typechecks,
+builds `build/decky-heroic-integration.zip`, verifies the ZIP's contents and runs
+the Python, shortcut and packaged React panel tests. CI runs the same command.
+`npm run deploy` installs a test build on this Deck and restarts Decky
+(`npx decky-kit rollback` undoes it).
 After a Steam update, `npm run check:steam` checks the local client files for
 the API names used by the plugin. It does not start Steam or modify the library.
 Tests use synthetic caches and a simulated Steam client. Live Steam APIs,

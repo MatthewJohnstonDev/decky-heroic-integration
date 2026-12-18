@@ -2,7 +2,7 @@
 
 ## After Steam or Decky updates
 
-1. Run `npm ci` with Node 24, then `npm test`. The panel tests import the compiled JavaScript from the actual Decky ZIP. The Steam fixtures include module exports, scope-only objects, frozen methods and late-loading collections.
+1. Run `npm ci` with Node 24, then `npm run check`. The panel tests import the compiled JavaScript from the actual Decky ZIP. The Steam fixtures include module exports, scope-only objects, frozen methods and late-loading collections.
 2. On a Deck, run `npm run check:steam`. For another Steam installation use `npm run check:steam -- /path/to/Steam`. This read-only check looks for API names in the JavaScript listed by the most recent client installation manifest. A missing name points to an adapter to inspect. Finding a name cannot establish that Decky can access it or that its arguments still work.
 3. Check the loader's [frontend dependencies](https://github.com/SteamDeckHomebrew/decky-loader/blob/v4.0.0/frontend/package.json) against `npm ls @decky/ui @decky/api`. The development target is [Decky Loader 4.0.0](https://github.com/SteamDeckHomebrew/decky-loader/releases/tag/v4.0.0) with `@decky/ui` 5.0.4. Rollup uses the loader's runtime UI library. Decky's frontend library version and the Python plugin manifest API version are separate.
 4. Run the device checks below before publishing a release. Record the client build, Steam channel and Decky version with the results.
