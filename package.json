@@ -29,6 +29,7 @@
   "decky": {
     "include": [
       "MAINTENANCE.md"
-    ]
+    ],
+    "strict": true
   }
 }
