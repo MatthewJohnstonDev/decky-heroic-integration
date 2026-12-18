@@ -330,6 +330,8 @@ globalThis.DFL = {
   findModuleExport: (predicate) => [urls, InfoPanel, installManager].find(predicate),
   ButtonItem: "button",
   DialogButton: "button",
+  DialogButtonPrimary: "button",
+  DialogFooter: "footer",
   DialogHeader: "header",
   DialogBody: "div",
   ModalRoot: "div",

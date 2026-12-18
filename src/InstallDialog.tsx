@@ -1,11 +1,14 @@
 import {
   DialogBody,
   DialogButton,
+  DialogButtonPrimary,
+  DialogFooter,
   DialogHeader,
   DropdownItem,
+  Focusable,
   ModalRoot,
 } from "@decky/ui";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import { api, type InstallPlan } from "./api";
 import {
   activeDownload,
@@ -25,6 +28,30 @@ function bytes(value: number) {
     ? `${(mib / 1024).toFixed(2)} GiB`
     : `${mib.toFixed(1)} MiB`;
 }
+
+/** Equal-width buttons in one row, like Steam's own confirm dialogs. */
+export function DialogActions({ children }: { children: ReactNode }) {
+  return (
+    <DialogFooter>
+      <Focusable
+        flow-children="horizontal"
+        style={{ display: "flex", gap: 12, marginTop: 8 }}
+      >
+        {children}
+      </Focusable>
+    </DialogFooter>
+  );
+}
+
+export const actionButton: CSSProperties = { flex: "1 1 0", minWidth: 0 };
+
+export const alertStyle: CSSProperties = {
+  color: "#ffce91",
+  marginTop: 10,
+  overflowWrap: "anywhere",
+};
+
+const rowButton: CSSProperties = { marginTop: 10 };
 
 export function DownloadRow({
   gameKey,
@@ -83,6 +110,7 @@ export function DownloadRow({
             {job.eta && ` · ${job.eta} left`}
           </div>
           <DialogButton
+            style={rowButton}
             disabled={cancelling || job.status === "cancelling"}
             onClick={() => cancel(job.id)}
           >
@@ -90,13 +118,14 @@ export function DownloadRow({
               ? "Cancelling…"
               : "Cancel download"}
           </DialogButton>
-          {error && <div>{error}</div>}
+          {error && <div style={alertStyle}>{error}</div>}
         </>
       ) : (
         <div style={{ fontSize: 13 }}>
           {job.message}
           {job.status !== "done" && <div>{job.path}</div>}
           <DialogButton
+            style={rowButton}
             onClick={() => {
               setError("");
               void dismissDownload(job.id).catch(() =>
@@ -106,7 +135,7 @@ export function DownloadRow({
           >
             Dismiss
           </DialogButton>
-          {error && <div>{error}</div>}
+          {error && <div style={alertStyle}>{error}</div>}
         </div>
       )}
     </div>
@@ -218,6 +247,8 @@ function InstallDialog({
   const cancel = () => {
     if (!busy) close();
   };
+  // Retry is the main action only when there is nothing to install yet.
+  const RetryButton = plan ? DialogButton : DialogButtonPrimary;
   return (
     <ModalRoot
       closeModal={cancel}
@@ -272,7 +303,7 @@ function InstallDialog({
                     fontSize: 13,
                     color: "#b7cddd",
                     overflowWrap: "anywhere",
-                    marginBottom: 12,
+                    marginTop: 8,
                   }}
                 >
                   {target}
@@ -291,44 +322,54 @@ function InstallDialog({
                     <div>Not enough space. Allow 256 MiB extra.</div>
                   )}
                 </div>
-                <DialogButton
-                  disabled={!enoughSpace || busy}
-                  onClick={() => confirm(false)}
-                >
-                  {busy
-                    ? "Starting…"
-                    : plan.registerOnly
-                      ? "Finish installation"
-                      : plan.previous === target
-                        ? "Retry download"
-                        : "Install"}
-                </DialogButton>
               </>
             )}
             {error && (
-              <>
-                <div role="alert" style={{ color: "#ffce91" }}>
-                  {error}
-                </div>
-                <DialogButton
-                  disabled={busy}
-                  onClick={() => setAttempt(attempt + 1)}
-                >
-                  Retry
-                </DialogButton>
-              </>
-            )}
-            {(error || plan) && (
-              <DialogButton disabled={busy} onClick={() => confirm(true)}>
-                Open Heroic instead
-              </DialogButton>
+              <div role="alert" style={alertStyle}>
+                {error}
+              </div>
             )}
           </>
         )}
-        <DialogButton disabled={busy} onClick={cancel}>
+      </DialogBody>
+      <DialogActions>
+        {!monitoring && plan && (
+          <DialogButtonPrimary
+            style={actionButton}
+            disabled={!enoughSpace || busy}
+            onClick={() => confirm(false)}
+          >
+            {busy
+              ? "Starting…"
+              : plan.registerOnly
+                ? "Finish installation"
+                : plan.previous === target
+                  ? "Retry download"
+                  : "Install"}
+          </DialogButtonPrimary>
+        )}
+        {!monitoring && error && (
+          <RetryButton
+            style={actionButton}
+            disabled={busy}
+            onClick={() => setAttempt(attempt + 1)}
+          >
+            Retry
+          </RetryButton>
+        )}
+        {!monitoring && (error || plan) && (
+          <DialogButton
+            style={actionButton}
+            disabled={busy}
+            onClick={() => confirm(true)}
+          >
+            Open Heroic instead
+          </DialogButton>
+        )}
+        <DialogButton style={actionButton} disabled={busy} onClick={cancel}>
           {monitoring ? "Close" : "Cancel"}
         </DialogButton>
-      </DialogBody>
+      </DialogActions>
     </ModalRoot>
   );
 }
