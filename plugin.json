@@ -2,5 +2,10 @@
   "name": "Heroic Integration",
   "author": "MatthewJohnstonDev",
   "flags": [],
-  "api_version": 1
+  "api_version": 1,
+  "publish": {
+    "tags": ["heroic", "epic", "gog", "amazon", "library", "launcher"],
+    "description": "Bring your Heroic Games Launcher library (Epic, GOG and Amazon) into Steam Gaming Mode as native-feeling games, with metadata, artwork, background installs and Quick Access controls. Heroic stays the launcher and source of truth.",
+    "image": ""
+  }
 }
