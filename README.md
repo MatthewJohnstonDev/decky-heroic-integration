@@ -31,7 +31,7 @@ for the compatibility check, module map and Gaming Mode test steps.
 - **Read-only interoperability bridge**:
   - Exposes a frozen, non-invasive `window.__HEROIC_INTEGRATION__` API (`version: 1`) with `getSteamAppIdForShortcut(shortcutId)`, `getEntryForShortcut(shortcutId)`, `getAllShortcutMappings()`, and `subscribe(listener)` so companion Decky plugins can optionally look up Steam catalogue IDs for Heroic shortcuts without conflicting UI patches.
 
-[Download the Alpha 5 plugin ZIP](https://github.com/MatthewJohnstonDev/decky-heroic-integration/releases/download/v0.1.0-alpha.5/decky-heroic-integration.zip)
+[Download the Alpha 6 plugin ZIP](https://github.com/MatthewJohnstonDev/decky-heroic-integration/releases/download/v0.1.0-alpha.6/decky-heroic-integration.zip)
 or [check all releases](https://github.com/MatthewJohnstonDev/decky-heroic-integration/releases)
 for newer builds. GitHub's `latest` link skips prereleases. In **Assets**, choose
 `decky-heroic-integration.zip` and leave it zipped for Decky. The automatic
