@@ -33,7 +33,15 @@ export type OverviewLike = Record<string, unknown> & {
   BIsOwned?: () => boolean;
   BIsSteamDeckVerified?: () => boolean;
   BIsSteamOSCompatible?: () => boolean;
+  BHasObservables?: () => boolean;
   __dhiHeroicShortcut?: boolean;
+};
+
+// appStore.m_mapApps: a MobX shallow map from app ID to overview.
+export type AppMapLike = {
+  get(appid: number): unknown;
+  set(appid: number, overview: unknown): unknown;
+  merge?(entries: [number, unknown][]): unknown;
 };
 
 export type CollectionLike = Record<string, unknown> & {
@@ -74,6 +82,7 @@ type AppDetailsStoreLike = {
 };
 
 export type NativeSteamHost = Host & {
+  appStore: Host["appStore"] & { m_mapApps?: AppMapLike };
   collectionStore?: CollectionStoreLike;
   appDetailsStore?: AppDetailsStoreLike;
   SteamUIStore?: {

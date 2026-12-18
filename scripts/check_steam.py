@@ -12,6 +12,7 @@ CHECKS = {
     "Library ownership": ("BIsOwned/subscribed_to", "BIsBorrowed/owner_account_id", "display_name"),
     "Collections": ("collectionStore", "allGamesCollection", "localGamesCollection", "local-install",
                     "UpdateAllApps", "GetAppOverviewByAppID", "RegisterForAppOverviewChanges"),
+    "Library tile refresh": ("m_mapApps", "BHasObservables", "most_available_per_client_data"),
     "Collection backups": ("userCollections", "GetUserCollectionsByName", "NewUnsavedCollection",
                            "AsDragDropCollection", "SetAppsAsFavorite", "SetAppsAsHidden"),
     "Store links": ("BuildStoreAppURL", "BuildStoreAppDlcURL"),
