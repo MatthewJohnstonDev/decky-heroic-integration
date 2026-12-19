@@ -16,14 +16,17 @@ export function filterLibrary(
     installed?: boolean;
     order: LibraryOrder;
     rank?: (game: Game) => number;
+    /** Extra conditions, such as the Steam match or Deck rating. */
+    include?: (game: Game) => boolean;
   },
 ) {
-  const { query, store, installed, order, rank } = filters;
+  const { query, store, installed, order, rank, include } = filters;
   const words = fold(query.trim()).split(/\s+/).filter(Boolean);
   return games
     .filter((game) => {
       if (store && game.store !== store) return false;
       if (installed !== undefined && game.installed !== installed) return false;
+      if (include && !include(game)) return false;
       if (!words.length) return true;
       const fields = fold(
         `${game.title} ${game.developer ?? ""} ${game.store}`,

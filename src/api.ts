@@ -4,8 +4,9 @@ import {
   type Game,
   type GameMetadataResponse,
   type IdentityMapping,
+  type LibraryMatchState,
   type LibrarySnapshot,
-  type MatchBatchResponse,
+  type MappingUpdate,
   type MatchCandidate,
   type PluginSettings,
   type SteamMetadata,
@@ -31,6 +32,10 @@ export type InstallationState = {
   runners: string[];
   installed: Record<string, Pick<Game, "installSize" | "installSizeBytes">>;
   queued: string[];
+  /** Failed installs that Heroic still lists. */
+  repair?: string[];
+  /** Installed games with a newer build. */
+  updates?: Record<string, "plugin" | "heroic">;
 };
 
 export type InstallPlan = {
@@ -48,14 +53,63 @@ export type InstallPlan = {
   download: number;
   disk: number;
   language: string;
+  /** Language choices. Empty when there is nothing to choose. */
+  languages?: string[];
+  /** Owned DLC that this base-game install leaves out. */
+  dlcs?: number;
+};
+
+export type Diagnostics = {
+  plugin: string;
+  decky: string;
+  steam: string;
+  heroic: string;
+};
+
+export type DriveOption = {
+  id: string;
+  name: string;
+  path: string;
+  free: number;
+};
+
+export type QueuedInstall = {
+  id: string;
+  key: string;
+  title: string;
+  drive: string;
+  driveName: string;
+  language?: string | null;
+};
+
+export type SkippedInstall = {
+  id: string;
+  key: string;
+  title: string;
+  reason: string;
+};
+
+export type DownloadQueue = {
+  queue: QueuedInstall[];
+  skipped: SkippedInstall[];
 };
 
 export type UninstallPlan = { token: string; path: string; missing: boolean };
 
+export type UpdatePlan = {
+  token: string;
+  path: string;
+  installed: string;
+  latest: string;
+};
+
+/** Files left by a cancelled or failed download that may be deleted. */
+export type PartialDownload = { path: string; bytes: number };
+
 export type Download = {
   id: string;
   key: string;
-  action?: "uninstall";
+  action?: "uninstall" | "update";
   title: string;
   path: string;
   download: number;
@@ -77,6 +131,33 @@ export type BackupSummary = {
   collections: number;
 };
 
+/** A saved copy of Steam matches and sync choices. */
+export type MatchBackupSummary = {
+  name: string;
+  path: string;
+  createdAt: string;
+  automatic: boolean;
+  games: number;
+  manual: number;
+  noMatch: number;
+  auto: number;
+  syncSkips: number;
+  syncAllows: number;
+};
+
+export type MatchRestoreResult = {
+  manual: number;
+  noMatch: number;
+  auto: number;
+  syncSkips: number;
+  syncAllows: number;
+  /** Saved choices left alone because a different match or sync choice was made since. */
+  kept: number;
+  unchanged: number;
+  /** Restored Steam matches without cached Steam details yet. */
+  needDetails: number;
+};
+
 type Failure = { error: string };
 
 export const api = {
@@ -93,8 +174,23 @@ export const api = {
     getRpc<[string], (BackupSummary & { backup: CollectionBackup }) | Failure>(
       "read_collection_backup",
     )(location),
-  prepareInstall: (key: string) =>
-    getRpc<[string], InstallPlan | { error: string }>("prepare_install")(key),
+  saveMatchBackup: () =>
+    getRpc<
+      [boolean],
+      (MatchBackupSummary & { skipped: false }) | { skipped: true } | Failure
+    >("save_match_backup")(false),
+  listMatchBackups: () =>
+    getRpc<[], { directory: string; backups: MatchBackupSummary[] } | Failure>(
+      "list_match_backups",
+    )(),
+  restoreMatchBackup: (location: string) =>
+    getRpc<[string], MatchRestoreResult | Failure>("restore_match_backup")(
+      location,
+    ),
+  prepareInstall: (key: string, language?: string) =>
+    getRpc<[string, string | null], InstallPlan | { error: string }>(
+      "prepare_install",
+    )(key, language ?? null),
   startInstall: (key: string, token: string, drive: string) =>
     getRpc<[string, string, string], { job: Download } | { error: string }>(
       "start_install",
@@ -107,7 +203,34 @@ export const api = {
     getRpc<[string, string], { job: Download } | { error: string }>(
       "start_uninstall",
     )(key, token),
-  downloadStatus: () => getRpc<[], Download | null>("download_status")(),
+  checkUpdates: () =>
+    getRpc<[], { updates: Record<string, "plugin" | "heroic"> }>(
+      "check_updates",
+    )(),
+  prepareUpdate: (key: string) =>
+    getRpc<[string], UpdatePlan | { error: string }>("prepare_update")(key),
+  startUpdate: (key: string, token: string) =>
+    getRpc<[string, string], { job: Download } | { error: string }>(
+      "start_update",
+    )(key, token),
+  downloadQueue: () =>
+    getRpc<[], DownloadQueue & { job: Download | null }>("download_queue")(),
+  listDrives: (key: string) => getRpc<[string], DriveOption[]>("list_drives")(key),
+  queueInstall: (key: string, drive: string, language?: string) =>
+    getRpc<
+      [string, string, string | null],
+      ({ item: QueuedInstall } & DownloadQueue) | { error: string }
+    >("queue_install")(key, drive, language ?? null),
+  removeQueued: (id: string) =>
+    getRpc<[string], DownloadQueue>("remove_queued")(id),
+  clearSkippedQueue: () =>
+    getRpc<[], DownloadQueue>("clear_skipped_queue")(),
+  partialDownload: (key: string) =>
+    getRpc<[string], PartialDownload | null>("partial_download")(key),
+  deletePartialDownload: (key: string) =>
+    getRpc<[string], { ok: true } | { error: string }>(
+      "delete_partial_download",
+    )(key),
   dismissDownload: (id: string) =>
     getRpc<[string], boolean>("dismiss_download")(id),
   cancelInstall: (id: string) =>
@@ -129,8 +252,19 @@ export const api = {
         error?: string | null;
       }
     >("match_game")(heroicKey, force),
-  matchBatch: (heroicKeys: string[]) =>
-    getRpc<[string[]], MatchBatchResponse>("match_batch")(heroicKeys),
+  startLibraryMatch: () =>
+    getRpc<[], LibraryMatchState>("start_library_match")(),
+  rematchReview: () =>
+    getRpc<[], { count: number; job: LibraryMatchState } | { error: string }>(
+      "rematch_review",
+    )(),
+  libraryMatchStatus: (jobId: string, cursor: number) =>
+    getRpc<
+      [string, number],
+      LibraryMatchState & MappingUpdate & { cursor: number }
+    >("library_match_status")(jobId, cursor),
+  cancelLibraryMatch: () =>
+    getRpc<[], LibraryMatchState>("cancel_library_match")(),
   searchSteamCandidates: (query: string, heroicKey?: string) =>
     getRpc<
       [string, string | null],
@@ -149,6 +283,10 @@ export const api = {
         offline: boolean;
       }
     >("set_manual_match")(heroicKey, steamAppId, steamTitle ?? null),
+  setSkipSync: (heroicKeys: string[], skip: boolean) =>
+    getRpc<[string[], boolean], { mappings: Record<string, IdentityMapping> }>(
+      "set_skip_sync",
+    )(heroicKeys, skip),
   getGameMetadata: (heroicKey: string, forceRefresh = false) =>
     getRpc<[string, boolean], GameMetadataResponse>("get_game_metadata")(
       heroicKey,
@@ -168,6 +306,7 @@ export const api = {
     ),
   getArtworkData: (heroicKey: string) =>
     getRpc<[string], ArtworkBundle>("get_artwork_data")(heroicKey),
+  diagnostics: () => getRpc<[], Diagnostics>("diagnostics")(),
   clearMetadataCache: () =>
     getRpc<[], { ok: boolean }>("clear_metadata_cache")(),
   logDiagnostic: (message: string) =>

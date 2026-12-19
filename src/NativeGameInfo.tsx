@@ -19,6 +19,7 @@ import {
 } from "./nativeSteam";
 import { heroicKeyOf } from "./steam";
 import { DownloadRow } from "./InstallDialog";
+import { reportHook } from "./health";
 
 // Game Info builds its quick links before Navigation sees them. Keep Steam's
 // URL builder, including its tracking arguments and parental controls.
@@ -126,6 +127,11 @@ export function installNativeAppPagePatch(): () => void {
   const reportMissing = (stage: string) => {
     if (reportedMissing) return;
     reportedMissing = true;
+    reportHook(
+      "appPage",
+      "degraded",
+      `Steam's game page changed (${stage}). Its own details are shown instead.`,
+    );
     void api.logDiagnostic(`Overview unavailable: ${stage}`).catch(() => {});
   };
   const patch = routerHook.addPatch(appRoute, (tree: any) => {

@@ -132,6 +132,14 @@ class UninstallTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("job", await self.service.start("legendary:101", plan["token"], "card"))
         await self.service.task
         self.assertTrue((folder / "mod.pak").exists())
+        # The runner exited without re-registering the game. The failed retry
+        # must never turn leftovers into a disposable partial, even after reload.
+        self.assertEqual(self.service.job["status"], "failed")
+        for service in (self.service, Downloads(self.home, self.home / "plugin")):
+            self.assertIsNone(service.partial("legendary:101"))
+            self.assertIn("error", await service.delete_partial("legendary:101"))
+            self.assertTrue((folder / "mod.pak").exists())
+            self.assertIsNone((await service.prepare("legendary:101"))["previous"])
 
     async def test_gog_removes_folder_manifest_and_only_its_own_row(self):
         support = self.gogdl / "gog-support/101"
@@ -180,6 +188,18 @@ class UninstallTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("gog:101", self.installed())
         self.assertEqual((await self.uninstall("gog:101"))["status"], "done")
         self.assertNotIn("gog:101", self.installed())
+
+    async def test_gog_uninstall_checks_support_and_game_mounts_before_deleting(self):
+        folder = self.folders["gog"]
+        support = self.gogdl / "gog-support/101"
+        support.mkdir(parents=True)
+        (support / "keep").touch()
+        with patch("py_modules.installers.check_mounts", side_effect=OSError("unreadable")) as check:
+            self.assertIn("error", await self.service.prepare_uninstall("gog:101"))
+            check.assert_called_with(folder, support)
+        self.assertTrue((support / "keep").is_file())
+        self.assertTrue((folder / "data/game.pak").is_file())
+        self.assertIn("gog:101", self.installed())
 
     async def test_gog_keeps_rows_heroic_writes_during_removal(self):
         tool = GOG(self.root, "101")

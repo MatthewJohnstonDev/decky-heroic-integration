@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import calendar
 import datetime
+import email.utils
 import gzip
 import html
 import json
@@ -36,6 +37,8 @@ ALLOWED_API_HOSTS = {
     "store.steampowered.com",
     "api.steampowered.com",
     "www.protondb.com",
+    # Public GOG build lists, for update checks.
+    "content-system.gog.com",
 }
 
 ALLOWED_MEDIA_SUFFIXES = (
@@ -54,6 +57,7 @@ MIN_HOST_INTERVAL = {
     "store.steampowered.com": 0.35,
     "api.steampowered.com": 0.25,
     "www.protondb.com": 0.50,
+    "content-system.gog.com": 1.0,
 }
 
 SYSTEM_CA_BUNDLES = (
@@ -110,6 +114,48 @@ ALLOWED_STEAM_CATEGORIES = {
 
 _RATE_LOCK = threading.Lock()
 _LAST_REQUEST: Dict[str, float] = {}
+# A host that answered 429 is paused until this monotonic time.
+_COOLDOWN: Dict[str, float] = {}
+_REQUESTS = 0
+DEFAULT_COOLDOWN = 60.0
+MAX_COOLDOWN = 300.0
+
+
+class RateLimited(urllib.error.URLError):
+    """Steam asked for fewer requests. The host stays paused until its cooldown ends."""
+
+    def __init__(self, host: str, seconds: float) -> None:
+        super().__init__(f"{host} rate limited")
+        self.host = host
+        self.seconds = seconds
+
+    def __str__(self) -> str:
+        return "Steam is limiting requests. Try again in a few minutes."
+
+
+def cooldown_remaining(host: str = "store.steampowered.com") -> float:
+    with _RATE_LOCK:
+        return max(0.0, _COOLDOWN.get(host, 0.0) - time.monotonic())
+
+
+def request_count() -> int:
+    """Network requests attempted so far, so a background job can pace itself."""
+    return _REQUESTS
+
+
+def _retry_after(value: Any) -> float:
+    seconds = DEFAULT_COOLDOWN
+    if isinstance(value, str) and value.strip():
+        try:
+            seconds = float(value)
+        except ValueError:
+            try:
+                seconds = email.utils.parsedate_to_datetime(value).timestamp() - time.time()
+            except (TypeError, ValueError, IndexError, OverflowError):
+                seconds = DEFAULT_COOLDOWN
+    if seconds != seconds:  # NaN
+        seconds = DEFAULT_COOLDOWN
+    return min(MAX_COOLDOWN, max(5.0, seconds))
 _SSL_CONTEXT: Optional[ssl.SSLContext] = None
 _SSL_LOCK = threading.Lock()
 
@@ -202,6 +248,7 @@ def safe_media_url(value: Any) -> Optional[str]:
 
 
 def _rate_limit(host: str) -> None:
+    global _REQUESTS
     interval = MIN_HOST_INTERVAL.get(host, 0.25)
     with _RATE_LOCK:
         now = time.monotonic()
@@ -210,6 +257,7 @@ def _rate_limit(host: str) -> None:
         if wait > 0:
             time.sleep(wait)
         _LAST_REQUEST[host] = time.monotonic()
+        _REQUESTS += 1
 
 
 def _http_get(url: str, *, allow_media_hosts: bool = False, max_bytes: int = MAX_JSON_BYTES) -> Tuple[bytes, str]:
@@ -223,6 +271,9 @@ def _http_get(url: str, *, allow_media_hosts: bool = False, max_bytes: int = MAX
     elif host not in ALLOWED_API_HOSTS:
         raise ValueError(f"Host not in API allowlist: {host}")
 
+    remaining = cooldown_remaining(host)
+    if remaining > 0:
+        raise RateLimited(host, remaining)
     _rate_limit(host)
     req = urllib.request.Request(
         url,
@@ -242,6 +293,18 @@ def _http_get(url: str, *, allow_media_hosts: bool = False, max_bytes: int = MAX
             if len(data) > max_bytes:
                 raise ValueError("Response exceeded size limit")
             return _decompress(data, cenc), ctype
+    except urllib.error.HTTPError as exc:
+        headers = getattr(exc, "headers", None)
+        retry = headers.get("Retry-After") if headers is not None else None
+        if exc.code == 429 or (exc.code == 503 and retry):
+            delay = _retry_after(retry)
+            with _RATE_LOCK:
+                _COOLDOWN[host] = max(_COOLDOWN.get(host, 0.0), time.monotonic() + delay)
+            _log_warning(f"{host} asked for fewer requests. Pausing for {int(delay)} s.")
+            exc.close()
+            raise RateLimited(host, delay) from None
+        _log_warning(f"HTTP GET failed for {host}: HTTP {exc.code}")
+        raise
     except Exception as exc:
         _log_warning(f"HTTP GET failed for {host}: {type(exc).__name__}: {exc}")
         raise
@@ -253,22 +316,22 @@ def _http_get_json(url: str) -> Any:
 
 
 def parse_store_search(payload: Any) -> List[Dict[str, Any]]:
-    """Parse Steam's storesearch API JSON into normalized candidates."""
-    if not isinstance(payload, dict):
-        return []
+    """Only a valid storesearch response can establish a cacheable miss."""
+    if not isinstance(payload, dict) or not payload.get("success", True) or payload.get("error"):
+        raise ValueError("Steam search failed")
     items = payload.get("items")
     if not isinstance(items, list):
-        return []
+        raise ValueError("Invalid Steam search response")
     out: List[Dict[str, Any]] = []
     for item in items:
         if not isinstance(item, dict):
-            continue
+            raise ValueError("Invalid Steam search item")
         if item.get("type") not in (None, "app"):
             continue
         app_id = item.get("id")
         name = item.get("name")
-        if not isinstance(app_id, int) or app_id <= 0 or not isinstance(name, str) or not name.strip():
-            continue
+        if type(app_id) is not int or app_id <= 0 or not isinstance(name, str) or not name.strip():
+            raise ValueError("Invalid Steam search app")
         out.append(
             {
                 "steamAppId": app_id,
@@ -469,22 +532,55 @@ def search_steam_store(query: str) -> List[Dict[str, Any]]:
     return parse_store_search(payload)
 
 
-def fetch_deck_compat(app_id: int) -> Optional[Dict[str, Any]]:
+def fetch_deck_compat(app_id: int, strict: bool = False) -> Optional[Dict[str, Any]]:
+    """Valve's Deck report, or None. With `strict`, a rate limit is raised instead."""
     url = (
         "https://store.steampowered.com/saleaction/ajaxgetdeckappcompatibilityreport"
         f"?nAppID={int(app_id)}"
     )
     try:
         return parse_deck_compat(_http_get_json(url))
-    except (OSError, ValueError, urllib.error.URLError):
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        if strict and isinstance(exc, RateLimited):
+            raise
         return None
 
 
-def fetch_steam_metadata(steam_app_id: int) -> Optional[Dict[str, Any]]:
-    """Fetch public Steam details, reviews summary, Deck compat, and ProtonDB summary."""
-    app_id = int(steam_app_id)
+def _app_details(app_id: int) -> Optional[Dict[str, Any]]:
     details_url = f"https://store.steampowered.com/api/appdetails?appids={app_id}&l=english"
-    details = parse_app_details(app_id, _http_get_json(details_url))
+    return parse_app_details(app_id, _http_get_json(details_url))
+
+
+def fetch_app_basics(steam_app_id: int) -> Optional[Dict[str, Any]]:
+    """Developers and release year from a single request, as match evidence."""
+    details = _app_details(int(steam_app_id))
+    if not details:
+        return None
+    return {"developers": details.get("developers") or [], "releaseYear": details.get("releaseYear")}
+
+
+def fetch_app_candidate(steam_app_id: int) -> Optional[Dict[str, Any]]:
+    """Candidate card data for a direct Steam AppID lookup."""
+    details = _app_details(int(steam_app_id))
+    if not details:
+        return None
+    return {
+        "steamAppId": int(steam_app_id),
+        "title": details.get("title") or f"App {int(steam_app_id)}",
+        "capsuleImage": details.get("capsuleImage") or details.get("headerImage"),
+        "developers": details.get("developers") or [],
+        "releaseYear": details.get("releaseYear"),
+    }
+
+
+def fetch_steam_metadata(steam_app_id: int, strict: bool = False) -> Optional[Dict[str, Any]]:
+    """Fetch public Steam details, reviews summary, Deck compat, and ProtonDB summary.
+
+    Secondary lookups are best effort. With `strict`, a rate limit on any of
+    them is raised, so a background job waits instead of caching partial data.
+    """
+    app_id = int(steam_app_id)
+    details = _app_details(app_id)
     if not details:
         return None
 
@@ -503,17 +599,19 @@ def fetch_steam_metadata(steam_app_id: int) -> Optional[Dict[str, Any]]:
         )
         rev_url = f"https://api.steampowered.com/IUserReviewsService/GetAppReviews/v1/?{rev_params}"
         reviews = parse_reviews_summary(_http_get_json(rev_url))
-    except (OSError, ValueError, urllib.error.URLError):
-        pass
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        if strict and isinstance(exc, RateLimited):
+            raise
 
-    deck_compat = fetch_deck_compat(app_id)
+    deck_compat = fetch_deck_compat(app_id, strict)
 
     proton_db = None
     try:
         pdb_url = f"https://www.protondb.com/api/v1/reports/summaries/{app_id}.json"
         proton_db = parse_protondb(_http_get_json(pdb_url))
-    except (OSError, ValueError, urllib.error.URLError):
-        pass
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        if strict and isinstance(exc, RateLimited):
+            raise
 
     details["reviews"] = reviews
     details["deckCompat"] = deck_compat

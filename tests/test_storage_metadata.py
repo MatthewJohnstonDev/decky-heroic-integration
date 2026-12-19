@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -25,6 +26,36 @@ class StorageAndMetadataTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.storage = Storage(self.root / "state.db")
         self.addCleanup(self.storage.close)
+
+    def test_sync_preference_migration_and_match_writes_preserve_choices(self):
+        conn = sqlite3.connect(self.storage.db_path)
+        with conn:
+            conn.executescript("""
+                CREATE TABLE identity_mappings (
+                    heroic_key TEXT PRIMARY KEY, steam_app_id INTEGER, match_source TEXT NOT NULL DEFAULT 'unresolved',
+                    confidence REAL NOT NULL DEFAULT 0, steam_title TEXT, shortcut_id INTEGER,
+                    managed_by_plugin INTEGER NOT NULL DEFAULT 0, skip_sync INTEGER NOT NULL DEFAULT 0,
+                    candidates_json TEXT, updated_at INTEGER NOT NULL
+                );
+                INSERT INTO identity_mappings (heroic_key, skip_sync, shortcut_id, managed_by_plugin, updated_at)
+                VALUES ('gog:1', 1, 3000000001, 1, 1), ('gog:2', 0, NULL, 0, 1);
+            """)
+        conn.close()
+        old = self.storage.get_all_mappings()
+        self.assertTrue(old["gog:1"]["skipSync"])
+        self.assertFalse(old["gog:1"]["allowSync"])
+        self.assertFalse(old["gog:2"]["allowSync"])
+        self.storage.set_skip_sync(["gog:1"], False)
+        auto = self.storage.save_auto_match("gog:1", 220, "auto", 0.94, "Auto", [])
+        manual = self.storage.save_manual_match("gog:1", 400, "Manual")
+        self.storage.close()
+        for row in (auto, manual, self.storage.get_mapping("gog:1")):
+            self.assertTrue(row["allowSync"])
+            self.assertFalse(row["skipSync"])
+            self.assertEqual((row["shortcutId"], row["managedByPlugin"]), (3000000001, True))
+        skipped = self.storage.set_skip_sync(["gog:1"], True)["gog:1"]
+        self.assertTrue(skipped["skipSync"])
+        self.assertFalse(skipped["allowSync"])
 
     def test_three_identities_and_manual_override_protection(self):
         key = "gog:1207658924"

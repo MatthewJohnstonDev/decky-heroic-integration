@@ -18,7 +18,7 @@ import {
   type HeroicCapabilities,
   type IdentityMapping,
   type LibrarySnapshot,
-  type MatchBatchResponse,
+  type MappingUpdate,
   type PluginSettings,
   type SteamMetadata,
   type SteamMetadataSummary,
@@ -192,6 +192,17 @@ function publish() {
   sessionListeners.forEach((fn) => fn());
 }
 
+export function applyUpdates(updates: Record<string, "plugin" | "heroic">) {
+  const games = session.games.map((game) => {
+    const next = game.installed || game.needsRepair ? updates[heroicKeyOf(game)] : undefined;
+    return game.update === next ? game : { ...game, update: next };
+  });
+  if (games.some((game, i) => game !== session.games[i])) {
+    installRevision++;
+    setSession({ games });
+  }
+}
+
 export function applyInstallationState(state: InstallationState): Game[] {
   const changed: Game[] = [];
   const games = session.games.map((game) => {
@@ -200,8 +211,17 @@ export function applyInstallationState(state: InstallationState): Game[] {
     const entry = state.installed[key];
     // Some runners write the manifest before Heroic finishes setup.
     if (state.queued.includes(key)) return game;
+    const needsRepair =
+      !entry && (state.repair ? state.repair.includes(key) : !!game.needsRepair);
+    const update = entry || needsRepair
+      ? state.updates
+        ? state.updates[key]
+        : game.update
+      : undefined;
     if (
       game.installed === !!entry &&
+      !!game.needsRepair === needsRepair &&
+      game.update === update &&
       (!entry ||
         !entry.installSizeBytes ||
         game.installSizeBytes === entry.installSizeBytes)
@@ -210,6 +230,8 @@ export function applyInstallationState(state: InstallationState): Game[] {
     const next = {
       ...game,
       installed: !!entry,
+      needsRepair,
+      update,
       installSize: entry?.installSize ?? null,
       installSizeBytes: entry?.installSizeBytes ?? null,
     };
@@ -240,10 +262,16 @@ export function useLibrarySession(): SessionState {
   return snap;
 }
 
-// Catalogue responses can arrive after a rescan or removal. They never
-// establish that a shortcut exists or give permission to edit it.
-function catalogueUpdate(mapping: IdentityMapping): IdentityMapping {
+type MappingChange = "lookup" | "manual" | "sync";
+
+// Lookups (including delayed Match Library batches) may predate a user edit
+// even with identical timestamps. Only the relevant action can override it.
+// Catalogue responses never establish shortcut existence or ownership.
+function catalogueUpdate(mapping: IdentityMapping, change: MappingChange): IdentityMapping {
   const current = session.mappings[mapping.heroicKey];
+  const keepMatch = change !== "manual" &&
+    (current?.matchSource === "manual" || current?.matchSource === "manual_unmatched");
+  const keepSync = change !== "sync" && (current?.skipSync || current?.allowSync);
   const shortcutId =
     current?.shortcutId ?? session.liveShortcuts[mapping.heroicKey] ?? null;
   const managedByPlugin =
@@ -251,7 +279,9 @@ function catalogueUpdate(mapping: IdentityMapping): IdentityMapping {
       ? (current.managedByPlugin ?? false)
       : false;
   return {
-    ...mapping,
+    ...(keepMatch ? current : mapping),
+    skipSync: keepSync ? current.skipSync : mapping.skipSync,
+    allowSync: keepSync ? current.allowSync : mapping.allowSync,
     shortcutId,
     managedByPlugin,
   };
@@ -260,11 +290,12 @@ function catalogueUpdate(mapping: IdentityMapping): IdentityMapping {
 export function updateMappingInSession(
   mapping: IdentityMapping,
   metadata?: SteamMetadata | null,
+  change: MappingChange = "lookup",
 ) {
   dirtyMappings.add(mapping.heroicKey);
   const nextMappings = {
     ...session.mappings,
-    [mapping.heroicKey]: catalogueUpdate(mapping),
+    [mapping.heroicKey]: catalogueUpdate(mapping, change),
   };
   const nextSummaries = { ...session.metadataSummaries };
   if (metadata && typeof metadata.steamAppId === "number") {
@@ -295,11 +326,11 @@ export function setPendingGameKey(heroicKey: string | null) {
   setSession({ pendingGameKey: heroicKey });
 }
 
-export function mergeBatchMappingsInSession(res: MatchBatchResponse) {
+export function mergeBatchMappingsInSession(res: MappingUpdate, change: "lookup" | "sync" = "lookup") {
   const mappings = { ...session.mappings };
   for (const mapping of Object.values(res.mappings ?? {})) {
     dirtyMappings.add(mapping.heroicKey);
-    mappings[mapping.heroicKey] = catalogueUpdate(mapping);
+    mappings[mapping.heroicKey] = catalogueUpdate(mapping, change);
   }
   setSession({
     mappings,
@@ -477,6 +508,8 @@ async function readLibrary(
           ? {
               ...g,
               installed: newer.installed,
+              needsRepair: newer.needsRepair,
+              update: newer.update,
               installSize: newer.installSize,
               installSizeBytes: newer.installSizeBytes,
             }

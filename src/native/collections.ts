@@ -25,6 +25,7 @@ import {
   emitDiag,
   replaceRegistry,
 } from "./registry.ts";
+import { reportHook } from "../health.ts";
 
 const ALL_GAMES_COLLECTION_IDS = new Set([
   "all-games",
@@ -147,6 +148,7 @@ function syncMobxCollections(
       if (retryTimer) clearTimeout(retryTimer);
       retryTimer = null;
       hydrationRetries = 0;
+      if (ready && injectionEnabled) reportHook("collections", "ok");
     } else if (!retryTimer && hydrationRetries < 10) {
       hydrationRetries++;
       retryTimer = setTimeout(() => {
@@ -155,6 +157,12 @@ function syncMobxCollections(
           syncAllPatchedOverviews(host);
         }
       }, 1200);
+    } else if (!retryTimer) {
+      reportHook(
+        "collections",
+        "degraded",
+        "All Games or Installed didn't pick up Heroic games. Open the library again or reload the plugin.",
+      );
     }
   } finally {
     inCollectionSync = false;

@@ -1,8 +1,8 @@
 import { toaster } from "@decky/api";
-import { useSyncExternalStore } from "react";
 import { api, type Download } from "./api";
 import {
   applyInstallationState,
+  applyUpdates,
   getSession,
   isShortcutScanComplete,
   refreshLibrarySession,
@@ -11,26 +11,34 @@ import {
 import { updateManagedOptions } from "./shortcuts";
 import { heroicKeyOf, type Host } from "./steam";
 
-// Progress changes once a second. Keep it out of the library registry so a
-// single transfer never causes Steam to rebuild collections or resort games.
-let job: Download | null = null;
-const listeners = new Set<() => void>();
-function subscribe(fn: () => void) {
-  listeners.add(fn);
-  return () => listeners.delete(fn);
+import { activeDownload, job, publish, publishQueue } from "./downloadState";
+export {
+  activeDownload,
+  downloadsBusy,
+  publishQueue,
+  useDownload,
+  useDownloadQueue,
+} from "./downloadState";
+
+export async function removeQueued(id: string) {
+  const signal = sessionSignal();
+  const next = await api.removeQueued(id);
+  if (!signal.aborted && next) publishQueue(next);
 }
-export function useDownload() {
-  return useSyncExternalStore(subscribe, () => job);
-}
-export function activeDownload() {
-  return job?.status === "running" || job?.status === "cancelling" ? job : null;
-}
-function publish(next: Download | null) {
-  job = next;
-  for (const fn of listeners) fn();
+
+export async function clearSkippedQueue() {
+  const signal = sessionSignal();
+  const next = await api.clearSkippedQueue();
+  if (!signal.aborted && next) publishQueue(next);
 }
 
 let wake: (() => void) | undefined;
+let checkUpdates: (() => void) | undefined;
+
+export function refreshUpdates() {
+  checkUpdates?.();
+}
+
 export function trackDownload(next: Download) {
   publish(next);
   wake?.();
@@ -68,8 +76,31 @@ export function watchDownloads(host: Host) {
   let timer: ReturnType<typeof setTimeout>;
   let revision = 0;
   let reconciledDoneId: string | null = null;
-  let reconcilingId: string | null = null;
+  const pending = new Map<string, boolean>();
   let reconcileAttempts = 0;
+  // The backend caches successful GOG checks for six hours and failures
+  // for 30 minutes. Keep checking even when the transfer poll is idle.
+  let updateTimer: ReturnType<typeof setTimeout>;
+  let checking = false;
+  async function check() {
+    if (checking || signal.aborted) return;
+    checking = true;
+    clearTimeout(updateTimer);
+    try {
+      const res = await api.checkUpdates();
+      if (signal.aborted || !res?.updates) return;
+      // The startup snapshot may predate this response. Join its Steam scan
+      // so the updates land on the games it publishes.
+      if (getSession().loading) await refreshLibrarySession(host);
+      if (!signal.aborted) applyUpdates(res.updates);
+    } catch {
+      // Keep the last known state and retry after the offline interval.
+    } finally {
+      checking = false;
+      if (!signal.aborted) updateTimer = setTimeout(check, 30 * 60 * 1000);
+    }
+  }
+
   function schedule(delay: number) {
     clearTimeout(timer);
     const request = ++revision;
@@ -77,7 +108,8 @@ export function watchDownloads(host: Host) {
   }
   async function poll(request: number) {
     try {
-      const next = await api.downloadStatus();
+      // The job and queue must describe the same instant during handoff.
+      const { job: next, ...nextQueue } = await api.downloadQueue();
       if (signal.aborted || request !== revision) return;
       const previous = activeDownload();
       const finished =
@@ -85,12 +117,18 @@ export function watchDownloads(host: Host) {
         next?.id === previous.id &&
         next.status !== "running" &&
         next.status !== "cancelling";
-      let needsScanRetry = false;
-      if (next?.status === "done" && (finished || reconciledDoneId !== next.id)) {
-        if (reconcilingId !== next.id) {
-          reconcilingId = next.id;
-          reconcileAttempts = 0;
-        }
+      // A poll can jump straight from one running job to another. Keep
+      // the previous key across scan retries, even if the next job fails.
+      if (previous && next && next.id !== previous.id) {
+        pending.set(previous.key, previous.action !== "uninstall");
+      }
+      if (
+        next?.status === "done" &&
+        (finished || reconciledDoneId !== next.id)
+      ) {
+        pending.set(next.key, next.action !== "uninstall");
+      }
+      if (pending.size || finished) {
         reconcileAttempts++;
         // The frontend may have missed the transition while Steam reloaded.
         // Wait for a complete shortcut scan before updating launch options.
@@ -106,17 +144,18 @@ export function watchDownloads(host: Host) {
         if (signal.aborted || request !== revision) return;
         const changed = applyInstallationState(state);
         const session = getSession();
-        const game = session.games.find((g) => heroicKeyOf(g) === next.key);
-        // Launch options depend on both states: an uninstalled game must not
-        // keep the flag that hides Heroic's window.
-        const expected = next.action !== "uninstall";
-        if (
-          game?.installed === expected &&
-          !!state.installed[next.key] === expected &&
-          !state.queued.includes(next.key) &&
-          !changed.includes(game)
-        )
-          changed.push(game);
+        for (const [key, expected] of pending) {
+          // A concurrent library refresh may already have consumed the change.
+          const game = session.gamesByKey.get(key);
+          if (
+            game?.installed === expected &&
+            state.runners.includes(game.runner) &&
+            !!state.installed[key] === expected &&
+            !state.queued.includes(key) &&
+            !changed.includes(game)
+          )
+            changed.push(game);
+        }
         for (const current of changed) {
           if (signal.aborted || request !== revision) return;
           const id = session.liveShortcuts[heroicKeyOf(current)];
@@ -126,15 +165,15 @@ export function watchDownloads(host: Host) {
           (isShortcutScanComplete() && session.games.length > 0) ||
           reconcileAttempts >= MAX_RECONCILE_ATTEMPTS
         ) {
-          reconciledDoneId = next.id;
-        } else {
-          needsScanRetry = true;
+          if (next?.status === "done") reconciledDoneId = next.id;
+          pending.clear();
+          reconcileAttempts = 0;
         }
       }
       if (signal.aborted || request !== revision) return;
-      publish(next);
-      if (activeDownload()) schedule(1000);
-      else if (needsScanRetry) schedule(2000);
+      publish(next, nextQueue);
+      if (activeDownload() || nextQueue.queue.length > 0) schedule(1000);
+      else if (pending.size) schedule(2000);
       if (finished) {
         try {
           toaster?.toast?.({
@@ -151,11 +190,15 @@ export function watchDownloads(host: Host) {
     }
   }
   wake = () => schedule(0);
+  checkUpdates = check;
   void poll(++revision);
+  void check();
   return () => {
     revision++;
     clearTimeout(timer);
+    clearTimeout(updateTimer);
+    checkUpdates = undefined;
     wake = undefined;
-    publish(null);
+    publish(null, { queue: [], skipped: [] });
   };
 }

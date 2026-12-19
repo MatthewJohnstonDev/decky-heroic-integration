@@ -10,6 +10,10 @@ export type Game = {
   id: string;
   title: string;
   installed: boolean;
+  /** Heroic lists an install that failed. Only Heroic can repair or remove it. */
+  needsRepair?: boolean;
+  /** A newer build is available. "plugin" updates in Gaming Mode; "heroic" hands off to Heroic. */
+  update?: "plugin" | "heroic";
   modified: number;
   developer?: string | null;
   installSize?: string | null;
@@ -53,6 +57,10 @@ export type IdentityMapping = {
   steamTitle: string | null;
   shortcutId: number | null;
   managedByPlugin?: boolean;
+  /** User excluded this item from bulk Steam sync (e.g. tool, beta, soundtrack). */
+  skipSync?: boolean;
+  /** Explicit permission to include this item even if its title looks like an extra. */
+  allowSync?: boolean;
   candidates: MatchCandidate[];
   updatedAt: number;
 };
@@ -161,8 +169,8 @@ export type PluginSettings = {
   injectIntoNativeLibrary: boolean;
   treatAsSteamPlatform: boolean;
   cardsPerRow: number;
+  /** The library page reopens on the last tab used. */
   defaultTab: "all" | "installed" | "uninstalled";
-  showHeroicArtFallback: boolean;
 };
 
 export const DEFAULT_SETTINGS: PluginSettings = {
@@ -172,7 +180,6 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   treatAsSteamPlatform: true,
   cardsPerRow: 4,
   defaultTab: "all",
-  showHeroicArtFallback: true,
 };
 
 export type ArtworkAsset = {
@@ -196,12 +203,24 @@ export type GameMetadataResponse = {
   error?: string | null;
 };
 
-export type MatchBatchResponse = {
-  matched: number;
-  ambiguous: number;
-  failed: number;
+export type MappingUpdate = {
   mappings: Record<string, IdentityMapping>;
   metadataSummaries: Record<string, SteamMetadataSummary>;
+};
+
+export type LibraryMatchState = {
+  id: string;
+  status: "idle" | "running" | "stopping" | "done" | "cancelled" | "failed";
+  phase?: "match" | "details";
+  done?: number;
+  total?: number;
+  matched?: number;
+  review?: number;
+  details?: number;
+  failed?: number;
+  /** Seconds left while Steam asks for fewer requests. */
+  waiting?: number;
+  message?: string;
 };
 
 export type InteropEntry = {

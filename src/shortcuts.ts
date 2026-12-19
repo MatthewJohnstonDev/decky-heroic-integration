@@ -1,4 +1,5 @@
 import { api } from "./api";
+import { isUpdating } from "./downloadState";
 import {
   getSession,
   sessionSignal,
@@ -32,6 +33,11 @@ export function ownsShortcut(
   );
 }
 
+function inCleanupScope(game: Game, scope: "uninstalled" | "all") {
+  // A game awaiting repair is still registered even though Play is disabled.
+  return scope === "all" || (!game.installed && !game.needsRepair);
+}
+
 export function managedGames(
   session: SessionState,
   scope: "uninstalled" | "all",
@@ -39,7 +45,7 @@ export function managedGames(
   return session.games.filter((game) => {
     const key = heroicKeyOf(game);
     return (
-      (scope === "all" || !game.installed) &&
+      inCleanupScope(game, scope) &&
       ownsShortcut(session, key, session.liveShortcuts[key])
     );
   });
@@ -68,7 +74,7 @@ export async function unlinkManagedGame(
     const session = getSession();
     if (signal.aborted || !ownsShortcut(session, key, id)) return false;
     const current = session.gamesByKey.get(key);
-    return !!current && (scope === "all" || !current.installed);
+    return !!current && inCleanupScope(current, scope);
   });
   if (!removed) return false;
   signal.throwIfAborted();
@@ -137,6 +143,9 @@ export async function performShortcutAction(
   action: ShortcutAction,
 ) {
   const signal = sessionSignal();
+  const key = heroicKeyOf(game);
+  const play = action === "play" || action === "createAndPlay";
+  if (play && isUpdating(key)) throw Error("Wait for the update to finish.");
   const fresh = await api.library();
   signal.throwIfAborted();
   const current = fresh.games.find((g) => heroicKeyOf(g) === heroicKeyOf(game));
@@ -152,13 +161,18 @@ export async function performShortcutAction(
   if (created && getSession().settings.autoApplyArtwork) {
     void syncShortcutArt(host, current, id).catch(() => {});
   }
-  if (action === "play" || action === "createAndPlay") {
+  if (play) {
     if (!created && ownsShortcut(getSession(), heroicKeyOf(current), id)) {
       await updateManagedOptions(host, current, id).catch(() => {});
       signal.throwIfAborted();
     }
+    // The update may have started while looking up or creating the shortcut.
+    const { job } = await api.downloadQueue();
+    signal.throwIfAborted();
+    if (isUpdating(key, job)) throw Error("Wait for the update to finish.");
     await verifiedShortcutOptions(host, id, current);
     signal.throwIfAborted();
+    if (isUpdating(key)) throw Error("Wait for the update to finish.");
     await host.SteamClient.Apps.RunGame(shortcutGameId(host, id), "", -1, 200);
   }
   return id;

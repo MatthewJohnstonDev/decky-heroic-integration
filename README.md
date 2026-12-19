@@ -1,7 +1,7 @@
 # decky-heroic-integration
 Seamlessly integrate Heroic Games Launcher into Steam Gaming Mode, with native library browsing, enriched game metadata and unified game management. Make games owned through Epic, GOG and Amazon feel like native Steam games, whilst retaining Heroic as the underlying launcher and source of truth.
 
-## Alpha 5
+## Alpha 8
 
 This is a testing build. Native library integration and background installs
 are new and experimental. It targets Decky Loader 4.0.0. Steam client updates can change
@@ -11,6 +11,7 @@ for the compatibility check, module map and Gaming Mode test steps.
 - **Heroic library**: Reads Epic, GOG and Amazon caches from Heroic Flatpak (or native config fallback). Store sign-in stays with Heroic. The plugin does not read storefront credentials or tokens.
 - **Background install and uninstall (experimental)**: Uses Heroic Flatpak's bundled Legendary, Nile and GOGDL tools. Select storage and track progress in Gaming Mode. GOG registration also updates Heroic's install list as described below.
 - **Collection backups**: Save and restore the Steam collections, Favorites and Hidden state of synced games. Steam keeps these on the device only. See [Back up your collections](#back-up-your-collections).
+- **Match backups** save Steam matches, “no Steam match” choices and sync preferences automatically. See [Back up your Steam matches](#back-up-your-steam-matches).
 - **Native Steam Library (test build)**
   Synced games appear in All Games. Installed follows Heroic’s install manifests.
   Steam’s Game Info uses the matched release for its Store Page and native
@@ -31,7 +32,7 @@ for the compatibility check, module map and Gaming Mode test steps.
 - **Read-only interoperability bridge**:
   - Exposes a frozen, non-invasive `window.__HEROIC_INTEGRATION__` API (`version: 1`) with `getSteamAppIdForShortcut(shortcutId)`, `getEntryForShortcut(shortcutId)`, `getAllShortcutMappings()`, and `subscribe(listener)` so companion Decky plugins can optionally look up Steam catalogue IDs for Heroic shortcuts without conflicting UI patches.
 
-[Download the Alpha 7 plugin ZIP](https://github.com/MatthewJohnstonDev/decky-heroic-integration/releases/download/v0.1.0-alpha.7/decky-heroic-integration.zip)
+[Download the Alpha 8 plugin ZIP](https://github.com/MatthewJohnstonDev/decky-heroic-integration/releases/download/v0.1.0-alpha.8/decky-heroic-integration.zip)
 or [check all releases](https://github.com/MatthewJohnstonDev/decky-heroic-integration/releases)
 for newer builds. GitHub's `latest` link skips prereleases. In **Assets**, choose
 `decky-heroic-integration.zip` and leave it zipped for Decky. The automatic
@@ -52,6 +53,11 @@ source code archives lack the compiled panel.
    for progress, speed, time remaining and cancellation. On compatible clients,
    the game page and Steam Downloads page show a separate Heroic row. Steam's
    queue controls do not manage these downloads. One transfer runs at a time.
+   To install another game, select **Install**, choose the drive and select
+   **Add to queue**. Quick Access lets you remove waiting games or see why a
+   game was skipped. Restarting Decky clears the waiting list.
+   Queued retries use the original drive. To start over elsewhere, remove
+   the partial files first. Reconnect removable storage before retrying.
 4. On completion the synced game should move into **Installed** and offer
    **Play**. Only unchanged plugin-created launch options switch to game mode.
    Cancellation and backend reload stop the transfer without deleting partial
@@ -63,12 +69,23 @@ source code archives lack the compiled panel.
    repair it in Heroic. The plugin keeps that failed registration out of
    **Installed** until the game's entry changes. Dismissing the message keeps
    the partial files and recovery details.
+   **Delete partial files** is available only for an eligible incomplete
+   download. The plugin must find its original folder marker and no nested
+   mounts. Older downloads and drives without extended attributes support
+   retry only. Folders kept after uninstalling are protected, even if a
+   reinstall fails.
 
 The installer targets Windows base games. Amazon uses its reported download
-size as a disk estimate. GOG supports generation 2 builds and selects English
-when offered, otherwise the first available language. For DLCs, other languages,
-Linux builds, EA/Ubisoft launchers or advanced setup use **Open Heroic instead**.
-Continue using Heroic for updates, repairs and prerequisites.
+size as a disk estimate. GOG supports generation 2 builds. To pick a language,
+start the install directly when no transfer is running. For DLCs, Linux
+builds, EA/Ubisoft launchers or advanced setup use **Open Heroic instead**.
+Eligible Epic games offer **Update**. The plugin checks the live build
+before confirmation and stops if Legendary selects a different build.
+Both plugin browsers block Play during the update. If a transfer is
+interrupted, choose **Retry update** to finish before playing. If
+Legendary requires verification, repair the
+game in Heroic and refresh the library. GOG update checks retry after an
+offline start. Use Heroic for other updates, repairs and prerequisites.
 
 Legendary and Nile register installations themselves. GOGDL does not: after
 checking the downloaded manifest and folder, the plugin backs up
@@ -110,6 +127,11 @@ copies and no shortcut, sync prefers an installed copy. Ties go to Epic,
 then GOG, then Amazon. You can still add another installed copy from its
 game details.
 
+**Skip in Steam sync** excludes a game from both bulk sync buttons, even
+when installed. Existing shortcuts stay in place. Uninstalled extras such
+as soundtracks are skipped by default. Choose **Allow in Steam sync** to
+include one. Steam ownership and duplicate checks still apply.
+
 To clean up older duplicates, choose **Review Duplicate Shortcuts** in Quick
 Access. Check which copy will stay and confirm each removal. Only plugin-managed
 shortcuts with a matching Steam AppID are eligible. Removing a shortcut leaves
@@ -134,6 +156,28 @@ works after a shortcut is recreated, on another device or after reinstalling
 SteamOS. Restoring only adds games to collections and creates collections
 that no longer exist. Games without a Steam shortcut are skipped, so sync
 them first and restore again.
+
+### Back up your Steam matches
+
+**Re-match Unmatched & Ambiguous** requests fresh Steam results only for
+those games, excluding games skipped from sync. A failed search leaves your
+previous results intact.
+
+Steam matches, “no Steam match” choices and sync preferences live in the plugin's
+database, which a plugin reinstall can remove. The plugin saves them to
+`~/Documents/Heroic Match Backups` when it starts, a minute after a match or
+sync preference changes, and when **Match Library** finishes even if you
+closed the page. This includes automatic matches made on opening a game. It writes a new
+file only when something changed and keeps the ten most recent automatic
+backups. To save one yourself, open **Settings & Diagnostics** and choose
+**Back Up Matches**. Manual backups are never deleted.
+
+Choose **Restore Matches…** to pick a backup, or **Choose a file…** for one
+stored elsewhere. Restoring keeps your current manual matches and explicit
+sync choices. Automatic matches only fill games that haven't been checked
+yet. If the plugin can't back up your current matches, it stops the restore.
+Backups never include Steam shortcuts, so restoring can't change which
+shortcuts the plugin manages.
 
 ### Try one installed game
 

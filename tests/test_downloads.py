@@ -9,9 +9,10 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from main import Plugin
-from py_modules.downloads import Downloads, require_idle, spawn
+from py_modules.downloads import BUSY, PARTIAL_MARKER, Downloads, require_idle, spawn
 from py_modules.heroic import FLATPAK_CACHE, INSTALLED_MANIFESTS, installation_state, snapshot
 from py_modules.installers import APP, MIB, Amazon, Epic, GOG, InstallError, progress
+from py_modules.updates import available_updates
 
 
 GOG_MANIFEST = {
@@ -127,6 +128,27 @@ class InstallTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(folder.exists())
             folder.rename(self.base / fail.__name__)
 
+    async def test_epic_install_needing_verification_cannot_report_success(self):
+        key = "legendary:101"
+        folder = self.base / "Epic-101"
+        manifest = self.root / INSTALLED_MANIFESTS["legendary"]
+        row = {"install_path": str(folder), "needs_verification": True}
+
+        async def incomplete(_):
+            (folder / "game.exe").touch()
+            manifest.write_text(json.dumps({"101": row}))
+            return 0
+
+        with patch.object(self.service, "_download", side_effect=incomplete):
+            await self.start(key)
+            await self.service.task
+        self.assertEqual(self.service.job["status"], "failed")
+        self.assertIn("repair", self.service.job["message"])
+        self.assertIn(key, self.service.partials)
+        self.assertEqual(installation_state(self.cache, blocked=self.service.blocked)["repair"], [key])
+        manifest.write_text(json.dumps({"101": {**row, "needs_verification": False}}))
+        self.assertIn(key, installation_state(self.cache, blocked=self.service.blocked)["installed"])
+
     async def test_failed_runner_registration_stays_unplayable_until_repaired(self):
         for runner, folder_name in (("nile", "Amazon-101"), ("legendary", "Epic-101")):
             key = f"{runner}:101"
@@ -139,7 +161,11 @@ class InstallTests(unittest.IsolatedAsyncioTestCase):
             async def runner_process(command):
                 (folder / "unfinished").touch()
                 write(row)
-                self.assertNotIn(key, installation_state(self.cache, blocked=self.service.blocked)["installed"])
+                running = installation_state(self.cache, blocked=self.service.blocked)
+                self.assertNotIn(key, running["installed"])
+                self.assertEqual(running["repair"], [])
+                game = next(g for g in snapshot(self.cache, blocked=self.service.blocked)["games"] if g["key"] == key)
+                self.assertFalse(game["needsRepair"])
                 return await spawn([sys.executable, "-c", "raise SystemExit(1)"])
             self.mock("spawn", runner_process)
             job = await self.start(key)
@@ -157,13 +183,18 @@ class InstallTests(unittest.IsolatedAsyncioTestCase):
                 state = await plugin.installation_state()
                 self.assertNotIn(key, state["installed"])
                 self.assertIn(f"{runner}:200", state["installed"])
+                self.assertEqual(state["repair"], [key])
                 game = next(g for g in (await plugin.library())["games"] if g["key"] == key)
                 self.assertFalse(game["installed"])
+                self.assertTrue(game["needsRepair"])
                 self.assertIn(key, plugin._installer().partials)
                 write({**row, "version": "repaired"})
-                self.assertIn(key, (await plugin.installation_state())["installed"])
+                state = await plugin.installation_state()
+                self.assertIn(key, state["installed"])
+                self.assertEqual(state["repair"], [])
                 game = next(g for g in (await plugin.library())["games"] if g["key"] == key)
                 self.assertTrue(game["installed"])
+                self.assertFalse(game["needsRepair"])
 
     async def test_interrupted_registration_stays_hidden_across_restarts_and_dismissal(self):
         key = "nile:101"
@@ -312,6 +343,244 @@ class InstallTests(unittest.IsolatedAsyncioTestCase):
         Path(job["path"]).mkdir()
         result = await recovered.start("nile:101", recovered.plan[0], "card")
         self.assertIn("in use", result["error"])
+
+    async def cancelled_partial(self, key, files=("data.pak",)):
+        async def runner(command):
+            folder = Path(command[command.index("--base-path") + 1]) / command[command.index("--game-folder") + 1] \
+                if "--base-path" in command else Path(command[command.index("--path") + 1])
+            if key.startswith("gog:"):
+                folder = folder / "My Game"
+            for name in files:
+                (folder / name).write_bytes(b"x" * 8192)
+            return await spawn([sys.executable, "-c", "raise SystemExit(1)"])
+        self.mock("spawn", runner)
+        job = await self.start(key)
+        await self.service.task
+        self.assertEqual(self.service.job["status"], "failed")
+        return job, Path(job["path"])
+
+    async def test_delete_partial_download_removes_only_the_recorded_folder(self):
+        key = "legendary:101"
+        job, folder = await self.cancelled_partial(key)
+        kept = self.base / "Epic-kept"
+        kept.mkdir()
+        (kept / "save").write_text("keep")
+        nested = folder / "nested"
+        nested.mkdir()
+        (nested / "data").touch()
+        (nested / "link").symlink_to(kept)
+        (folder / "link").symlink_to(kept)
+        self.service.kept["legendary:102"] = {"path": str(kept)}
+        info = self.service.partial(key)
+        self.assertEqual(info["path"], str(folder))
+        self.assertGreaterEqual(info["bytes"], 8192)
+        self.assertIsNone(self.service.partial("legendary:102"), "files kept by an uninstall are never offered")
+        self.idle.side_effect = InstallError("Close the Heroic launcher, including its tray window, then retry.")
+        self.assertIn("Close the Heroic launcher", (await self.service.delete_partial(key))["error"])
+        self.assertTrue(folder.is_dir())
+        self.idle.side_effect = None
+        self.assertEqual(await self.service.delete_partial(key), {"ok": True})
+        self.assertFalse(folder.exists())
+        self.assertTrue(kept.is_dir())
+        self.assertEqual((kept / "save").read_text(), "keep")
+        self.assertNotIn(key, self.service.partials)
+        self.assertNotIn(key, self.service.blocked)
+        self.assertIsNone(self.service.job)
+        saved = json.loads(self.service.journal.read_text())
+        self.assertNotIn(key, saved["partials"])
+        self.assertIn("legendary:102", saved["kept"])
+        self.assertIsNone(self.service.partial(key))
+        self.assertIn("error", await self.service.delete_partial(key))
+        self.assertIsNone((await self.service.prepare(key))["previous"])
+
+    async def test_reused_inode_and_unmarked_legacy_partials_never_authorize_cleanup(self):
+        key = "legendary:101"
+        _, folder = await self.cancelled_partial(key)
+        recovered = Downloads(self.home, self.home / "plugin")
+        self.addAsyncCleanup(recovered.close)
+        self.assertIsNotNone(recovered.partial(key))
+        (folder / "data.pak").unlink()
+        folder.rmdir()
+        folder.mkdir()
+        (folder / "save").write_text("keep")
+        # Force inode reuse on filesystems whose allocator does not reuse it immediately.
+        record = recovered.partials[key]
+        record["inode"] = folder.stat().st_ino
+        self.assertIsNone(recovered.partial(key))
+        self.assertIn("error", await recovered.delete_partial(key))
+        os.setxattr(folder, PARTIAL_MARKER, b"x" * 16)
+        self.assertIn("error", await recovered.delete_partial(key))
+        os.removexattr(folder, PARTIAL_MARKER)
+        record.pop("marker")
+        self.assertIn("error", await recovered.delete_partial(key))
+        self.assertEqual((folder / "save").read_text(), "keep")
+
+    async def test_drive_without_xattrs_can_retry_but_cannot_delete(self):
+        key = "nile:101"
+        with patch("os.setxattr", side_effect=OSError("unsupported")):
+            _, folder = await self.cancelled_partial(key)
+        self.assertEqual((await self.service.prepare(key))["previous"], str(folder))
+        self.assertIsNone(self.service.partial(key))
+        self.assertIn("error", await self.service.delete_partial(key))
+        self.assertTrue((folder / "data.pak").is_file())
+
+    async def test_nested_bind_mount_refused_before_any_partial_files_are_removed(self):
+        from io import BytesIO
+        key = "legendary:101"
+        _, folder = await self.cancelled_partial(key)
+        nested = folder / "data/other drive"
+        nested.mkdir(parents=True)
+        (nested / "keep").touch()
+        mount = os.fsencode(nested).replace(b" ", b"\\040")
+        original = open
+
+        def mounted(path, *args, **kwargs):
+            if path == "/proc/self/mountinfo":
+                return BytesIO(b"1 2 8:1 / " + mount + b" rw - ext4 /dev/sda1 rw\n")
+            return original(path, *args, **kwargs)
+
+        with patch("builtins.open", side_effect=mounted):
+            self.assertIsNone(self.service.partial(key))
+            self.assertIn("error", await self.service.delete_partial(key))
+        self.assertTrue((folder / "data.pak").is_file())
+        # A mount appearing after preflight is also refused at the open directory.
+        with patch("py_modules.installers._mount_id", side_effect=[1, 1, 1, 2]):
+            self.assertIn("error", await self.service.delete_partial(key))
+        self.assertTrue((nested / "keep").is_file())
+
+    async def test_delete_partial_download_refuses_changed_or_registered_folders(self):
+        key = "nile:101"
+        job, folder = await self.cancelled_partial(key)
+        manifest = self.root / INSTALLED_MANIFESTS["nile"]
+        # Heroic lists the game: only Heroic may repair or remove it.
+        manifest.write_text(json.dumps([{"id": "101", "path": str(folder)}]))
+        self.assertIsNone(self.service.partial(key))
+        manifest.write_text("[]")
+        self.assertIsNotNone(self.service.partial(key))
+        self.service.queue.append({"id": "retry", "key": key})
+        self.assertIsNone(self.service.partial(key))
+        self.assertIn("error", await self.service.delete_partial(key))
+        self.service.remove_queued("retry")
+        # Heroic queued it, so it may start writing there.
+        queue = self.root / "store/download-manager.json"
+        queue.parent.mkdir(parents=True, exist_ok=True)
+        queue.write_text(json.dumps({"queue": [{"type": "install", "params": {"runner": "nile", "appName": "101"}}]}))
+        self.assertIsNone(self.service.partial(key))
+        queue.unlink()
+        # Another game's install inside the folder.
+        other = self.root / INSTALLED_MANIFESTS["legendary"]
+        other.write_text(json.dumps({"200": {"install_path": str(folder / "Other")}}))
+        self.assertIsNone(self.service.partial(key))
+        other.write_text("{}")
+        # A tampered journal entry outside Heroic's storage.
+        record = self.service.partials[key]
+        self.service.partials[key] = {**record, "path": str(self.home), "inode": self.home.stat().st_ino,
+                                      "device": self.home.stat().st_dev}
+        self.assertIsNone(self.service.partial(key))
+        self.assertIn("error", await self.service.delete_partial(key))
+        self.assertTrue(self.home.is_dir())
+        # A replacement folder with the same name.
+        self.service.partials[key] = record
+        folder.rename(self.base / "moved")
+        folder.mkdir()
+        self.assertIsNone(self.service.partial(key))
+        self.assertIn("error", await self.service.delete_partial(key))
+        self.assertTrue((self.base / "moved/data.pak").exists())
+
+    async def test_delete_rechecks_identity_and_registration_after_idle_probe(self):
+        key = "nile:101"
+        _, folder = await self.cancelled_partial(key)
+        manifest = self.root / INSTALLED_MANIFESTS["nile"]
+
+        async def register(*_):
+            manifest.write_text(json.dumps([{"id": "101", "path": str(folder)}]))
+            return set()
+
+        self.idle.side_effect = register
+        self.assertIn("error", await self.service.delete_partial(key))
+        self.assertTrue((folder / "data.pak").is_file())
+        manifest.write_text("[]")
+
+        async def replace(*_):
+            folder.rename(self.base / "old")
+            folder.mkdir()
+            (folder / "mod.pak").touch()
+            return set()
+
+        self.idle.side_effect = replace
+        self.assertIn("error", await self.service.delete_partial(key))
+        self.assertTrue((folder / "mod.pak").is_file())
+        self.assertTrue((self.base / "old/data.pak").is_file())
+        self.assertIn(key, self.service.partials)
+
+    async def test_delete_partial_download_is_refused_during_a_transfer(self):
+        job, folder = await self.cancelled_partial("nile:101")
+
+        async def slow(command):
+            return await spawn([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.mock("spawn", slow)
+        await self.start("legendary:101")
+        self.assertEqual((await self.service.delete_partial("nile:101"))["error"], BUSY)
+        self.assertIsNone(self.service.partial("legendary:101"))
+        await self.service.cancel(self.service.job["id"])
+        self.assertEqual(await self.service.delete_partial("nile:101"), {"ok": True})
+
+    async def test_delete_partial_gog_download_also_removes_its_gogdl_records(self):
+        key = "gog:101"
+        tool = GOG(self.root, "101")
+        support = tool.data / "gog-support/101"
+        manifest = tool.data / "manifests/101"
+        for directory, removed in (("My Game", True), ("Another Folder", False)):
+            _, folder = await self.cancelled_partial(key)
+            self.assertTrue(support.is_dir())
+            self.assertEqual(len(os.getxattr(support, PARTIAL_MARKER)), 16)
+            (support / "redist").write_text("x")
+            manifest.write_text(json.dumps(dict(GOG_MANIFEST, installDirectory=directory)))
+            self.service = Downloads(self.home, self.home / "plugin")
+            self.addAsyncCleanup(self.service.close)
+            self.assertEqual(await self.service.delete_partial(key), {"ok": True})
+            self.assertFalse(folder.exists())
+            self.assertFalse(support.exists())
+            self.assertEqual(manifest.exists(), not removed, "a manifest for another folder stays")
+
+    async def test_partial_cleanup_preserves_preexisting_and_replaced_gog_support(self):
+        key = "gog:101"
+        support = GOG(self.root, "101").data / "gog-support/101"
+        for replacement in (False, True):
+            if not replacement:
+                support.mkdir(parents=True)
+                (support / "keep").write_text("unrelated")
+            _, folder = await self.cancelled_partial(key)
+            if replacement:
+                support.rename(support.with_name("old"))
+                support.mkdir()
+                (support / "keep").write_text("unrelated")
+            self.assertEqual(await self.service.delete_partial(key), {"ok": True})
+            self.assertFalse(folder.exists())
+            self.assertEqual((support / "keep").read_text(), "unrelated")
+            support.rename(support.with_name(f"kept-{replacement}"))
+
+    async def test_partial_cleanup_rechecks_gog_support_registrations_after_idle_probe(self):
+        key = "gog:101"
+        _, folder = await self.cancelled_partial(key)
+        support = GOG(self.root, "101").data / "gog-support/101"
+        nested = support / "other"
+        nested.mkdir(parents=True)
+        (nested / "game.exe").touch()
+        recovered = Downloads(self.home, self.home / "plugin")
+        self.addAsyncCleanup(recovered.close)
+        self.assertIsNotNone(recovered.partial(key))
+
+        async def register(*_):
+            (self.root / INSTALLED_MANIFESTS["legendary"]).write_text(
+                json.dumps({"other": {"install_path": str(nested)}}))
+            return set()
+
+        self.idle.side_effect = register
+        self.assertIn("error", await recovered.delete_partial(key))
+        self.assertIsNone(recovered.partial(key))
+        self.assertTrue((nested / "game.exe").is_file())
+        self.assertTrue((folder / "data.pak").is_file())
 
     async def test_revalidate_drive_space_game_and_plan_before_start(self):
         key = "legendary:101"
@@ -500,6 +769,82 @@ class InstallTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan["language"], "en-US")
         self.assertEqual((plan["download"], plan["disk"]), (78 * MIB, 112 * MIB))
 
+    def steam_language(self, name):
+        (self.home / ".steam").mkdir(exist_ok=True)
+        (self.home / ".steam/registry.vdf").write_text(
+            '"Registry"\n{\n\t"HKCU"\n\t{\n\t\t"Software"\n\t\t{\n\t\t\t"Valve"\n\t\t\t{\n'
+            '\t\t\t\t"Steam"\n\t\t\t\t{\n\t\t\t\t\t"Apps"\n\t\t\t\t\t{\n'
+            '\t\t\t\t\t\t"10"\t{ "language"\t"french" }\n\t\t\t\t\t}\n'
+            f'\t\t\t\t\t"language"\t\t"{name}"\n\t\t\t\t}}\n\t\t\t}}\n\t\t}}\n\t}}\n}}\n')
+
+    async def test_gog_language_follows_steam_then_the_dialog_choice(self):
+        info = json.loads(self.info.return_value)
+        del info["download_size"]
+        info["languages"] = ["en-US", "de-DE", "fr-FR", "bad lang"]
+        for language, megabytes in (("en-US", 8), ("de-DE", 9), ("fr-FR", 18)):
+            info["size"][language] = {"disk_size": 2 * megabytes * MIB, "download_size": megabytes * MIB}
+        info["dlcs"] = [{"id": "987"}, {"id": "988"}]
+        self.info.return_value = json.dumps(info).encode()
+        plan = await self.service.prepare("gog:101")
+        self.assertEqual((plan["language"], plan["languages"]), ("en-US", ["en-US", "de-DE", "fr-FR"]))
+        self.assertEqual(plan["dlcs"], 2)
+        self.steam_language("german")
+        plan = await self.service.prepare("gog:101")
+        self.assertEqual(plan["language"], "de-DE")
+        self.assertEqual(plan["download"], 79 * MIB)
+        self.assertEqual((await self.service.prepare("gog:101", "pt-BR"))["language"], "de-DE")
+        plan = await self.service.prepare("gog:101", "fr-FR")
+        self.assertEqual((plan["language"], plan["download"]), ("fr-FR", 88 * MIB))
+
+        async def runner(command):
+            self.assertEqual(command[command.index("--lang") + 1], "fr-FR")
+            return await spawn([sys.executable, "-c", "raise SystemExit(1)"])
+        self.mock("spawn", runner)
+        result = await self.service.start("gog:101", plan["token"], "card")
+        self.assertIn("job", result)
+        await self.service.task
+        self.assertEqual(self.service.job["status"], "failed")
+
+    async def test_gog_recovery_registers_the_language_that_was_downloaded(self):
+        info = json.loads(self.info.return_value)
+        info["languages"] = ["en-US", "fr-FR"]
+        self.info.return_value = json.dumps(info).encode()
+        tool = GOG(self.root, "101")
+        manifest = tool.data / "manifests/101"
+
+        async def runner(command):
+            (self.base / "My Game/game.exe").touch()
+            (self.base / "My Game/goggame-101.info").write_text('{"gameId":"101","buildId":"12345"}')
+            manifest.write_text(json.dumps(dict(GOG_MANIFEST, HGLInstallLanguage="fr-FR")))
+            tool.index.write_text('{"installed":[{"appName":"42"}]}')
+            return await spawn([sys.executable, "-c", "pass"])
+
+        self.mock("spawn", runner)
+        plan = await self.service.prepare("gog:101", "fr-FR")
+        await self.service.start("gog:101", plan["token"], "card")
+        await self.service.task
+        self.assertIn("library changed", self.service.job["message"])
+        self.steam_language("english")
+        plan = await self.service.prepare("gog:101", "en-US")
+        self.assertTrue(plan["registerOnly"])
+        self.assertEqual((plan["language"], plan["languages"]), ("fr-FR", []))
+        await self.service.start("gog:101", plan["token"], "card")
+        await self.service.task
+        self.assertEqual(self.service.job["status"], "done")
+        row = json.loads(tool.index.read_text())["installed"][-1]
+        self.assertEqual(row["language"], "fr-FR")
+
+    async def test_dlc_notice_counts_owned_epic_dlc_only(self):
+        info = json.loads(self.info.return_value)
+        info["game"] = {"owned_dlc": [{"app_name": "dlc1"}, {"app_name": "dlc2"}]}
+        self.info.return_value = json.dumps(info).encode()
+        plan = await self.service.prepare("legendary:101")
+        self.assertEqual((plan["dlcs"], plan["languages"]), (2, []))
+        self.assertEqual((await self.service.prepare("nile:101"))["dlcs"], 0)
+        info["game"] = {"owned_dlc": "not a list"}
+        self.info.return_value = json.dumps(info).encode()
+        self.assertEqual((await self.service.prepare("legendary:101"))["dlcs"], 0)
+
     async def test_gog_incomplete_or_mismatched_download_never_changes_the_index(self):
         tool = GOG(self.root, "101")
         tool.check()
@@ -655,3 +1000,712 @@ class InstallTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.service.job["status"], mode)
                 self.assertIn("Installation incomplete", self.service.job["message"])
                 self.assertEqual((self.service.job["speed"], self.service.job["eta"]), (0, ""))
+
+    def update_info(self, command):
+        self.assertEqual(command[-5:], ["info", "101", "--platform", "Windows", "--json"])
+        assets = (self.root / INSTALLED_MANIFESTS["legendary"]).with_name("assets.json")
+        version = json.loads(assets.read_text())["Windows"][0]["build_version"]
+        return json.dumps({"game": {"app_name": "101", "version": version},
+                           "manifest": {"build_version": version, "build_id": "build-" + version}}).encode()
+
+    def setup_update(self):
+        folder = self.base / "Epic-101"
+        folder.mkdir(parents=True)
+        (folder / "game.exe").write_text("1.0")
+        (folder / "data").write_text("1.0")
+        manifest = self.root / INSTALLED_MANIFESTS["legendary"]
+        manifest.write_text(json.dumps({"101": {"version": "1.0", "install_path": str(folder)}}))
+        manifest.with_name("assets.json").write_text(json.dumps({
+            "Windows": [{"app_name": "101", "build_version": "1.1"}],
+        }))
+        self.idle.return_value = set()
+        self.info.side_effect = self.update_info
+        return folder, manifest
+
+    async def test_cancelled_update_stays_unplayable_until_verified_retry(self):
+        key = "legendary:101"
+        folder, manifest = self.setup_update()
+        plan = await self.service.prepare_update(key)
+        started = asyncio.Event()
+
+        async def patch_one_file(command):
+            (folder / "data").write_text("1.1")
+            started.set()
+            return await spawn([sys.executable, "-c", "import time; time.sleep(30)"])
+
+        self.mock("spawn", patch_one_file)
+        await self.service.start_update(key, plan["token"])
+        await asyncio.wait_for(started.wait(), 5)
+        # Even a crash before cancellation is recorded must leave a repair marker.
+        on_disk = json.loads(self.service.journal.read_text())
+        self.assertEqual(installation_state(self.cache, blocked=on_disk["blocked"])["repair"], [key])
+        await self.service.cancel(plan["token"])
+        self.assertEqual(self.service.job["status"], "cancelled")
+        self.assertTrue(await self.service.dismiss(plan["token"]))
+        row = json.loads(manifest.read_text())["101"]
+        manifest.write_text(json.dumps({"101": {**row, "title": "Renamed"}}))
+        recovered = Downloads(self.home, self.home / "plugin")
+        self.addAsyncCleanup(recovered.close)
+        self.assertNotIn(key, installation_state(self.cache, blocked=recovered.blocked)["installed"])
+        self.assertIn(key, installation_state(self.cache, include_empty=True)["installed"])
+        self.assertIn("error", await recovered.prepare(key))
+        with patch.dict(os.environ, {"DECKY_USER_HOME": str(self.home)}):
+            plugin = Plugin(self.home / "plugin/plugin.db")
+            self.addCleanup(plugin._get_storage().close)
+            game = next(g for g in (await plugin.library())["games"] if g["key"] == key)
+            self.assertFalse(game["installed"])
+            self.assertTrue(game["needsRepair"])
+            self.assertEqual(game["update"], "plugin")
+            self.assertIn(key, (await plugin.installation_state())["repair"])
+
+        async def finish(_):
+            (folder / "game.exe").write_text("1.1")
+            manifest.write_text(json.dumps({"101": {**row, "version": "1.1"}}))
+            return 0
+
+        with patch.object(recovered, "_download", side_effect=finish):
+            retry = await recovered.prepare_update(key)
+            await recovered.start_update(key, retry["token"])
+            await recovered.task
+        self.assertEqual(recovered.job["status"], "done")
+        self.assertNotIn(key, json.loads(recovered.journal.read_text())["blocked"])
+        self.assertIn(key, installation_state(self.cache, blocked=recovered.blocked)["installed"])
+
+    async def test_live_update_manifest_must_match_confirmed_build_before_writes(self):
+        key = "legendary:101"
+        folder, manifest = self.setup_update()
+        assets = manifest.with_name("assets.json")
+
+        def fresh(command):
+            assets.write_text(json.dumps({"Windows": [{"app_name": "101", "build_version": "1.2"}]}))
+            return self.update_info(command)
+
+        self.info.side_effect = fresh
+        plan = await self.service.prepare_update(key)
+        self.assertEqual(plan["latest"], "1.2")
+        # Run the actual Flatpak adapter with a disposable Legendary module.
+        # Its downloader writes only if the adapter returns the CDN response.
+        package = self.home / "legendary"
+        package.mkdir()
+        (package / "__init__.py").write_text('__version__ = "0.21.1"')
+        (package / "cli.py").write_text("""
+import os
+from types import SimpleNamespace as Item
+from pathlib import Path
+class LegendaryCore:
+    def get_installed_game(self, app, skip_sync):
+        return Item(install_path=os.environ["FOLDER"], version="1.0", needs_verification=False, is_dlc=False)
+    def get_cdn_manifest(self, *args, **kwargs):
+        return (b"manifest",)
+    def load_manifest(self, data):
+        return Item(meta=Item(build_version=os.environ["VERSION"], build_id=os.environ["BUILD"]))
+def main():
+    LegendaryCore().get_cdn_manifest(Item(app_name="101"))
+    (Path(os.environ["FOLDER"]) / "data").write_text("download started")
+""")
+        async def runner(cmd):
+            args = cmd[cmd.index("-I"):]
+            args[3] = str(self.home)
+            return await spawn([sys.executable, *args])
+
+        self.mock("spawn", runner)
+        for version, build in [("1.3", "build-1.3"), ("1.2", "other-build"), ("1.2", "build-1.2")]:
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.home), "FOLDER": str(folder),
+                                        "VERSION": version, "BUILD": build}):
+                await self.service.start_update(key, plan["token"])
+                await self.service.task
+            if build == "build-1.2":
+                self.assertEqual((folder / "data").read_text(), "download started")
+            else:
+                self.assertEqual(self.service.job["status"], "failed")
+                self.assertIn("changed", self.service.job["message"])
+                self.assertEqual((folder / "data").read_text(), "1.0")
+                self.assertNotIn(key, self.service.blocked)
+                plan = await self.service.prepare_update(key)
+
+    async def test_external_update_retires_marker_before_a_later_move(self):
+        key = "legendary:101"
+        folder, manifest = self.setup_update()
+        plan = await self.service.prepare_update(key)
+        with patch.object(self.service, "_download", return_value=1):
+            await self.service.start_update(key, plan["token"])
+            await self.service.task
+        self.assertIn(key, self.service.blocked)  # Unknown failure could have patched files.
+        await self.service.dismiss(plan["token"])
+        for file in folder.iterdir():
+            file.write_text("1.1")
+        row = {"version": "1.1", "install_path": str(folder)}
+        manifest.write_text(json.dumps({"101": row}))
+        with patch.dict(os.environ, {"DECKY_USER_HOME": str(self.home)}):
+            plugin = Plugin(self.home / "plugin/plugin.db")
+            self.addCleanup(plugin._get_storage().close)
+            self.assertIn(key, (await plugin.installation_state())["installed"])
+            self.assertNotIn(key, json.loads(self.service.journal.read_text())["blocked"])
+            moved = folder.rename(self.base / "Moved")
+            manifest.write_text(json.dumps({"101": {**row, "install_path": str(moved)}}))
+            self.assertIn(key, (await plugin.installation_state())["installed"])
+
+    async def test_external_reinstall_requires_a_healthy_current_replacement(self):
+        key = "legendary:101"
+        folder, manifest = self.setup_update()
+        info = folder.stat()
+        self.service.blocked[key] = {"update": "1.0", "path": str(folder),
+                                     "directory": [info.st_dev, info.st_ino]}
+        self.service.save()
+        folder.rename(self.base / "interrupted")
+        folder.mkdir()
+        row = {"version": "1.1", "install_path": str(folder)}
+        with patch.dict(os.environ, {"DECKY_USER_HOME": str(self.home)}):
+            plugin = Plugin(self.home / "plugin/plugin.db")
+            self.addCleanup(plugin._get_storage().close)
+            manifest.write_text(json.dumps({"101": row}))
+            self.assertIn(key, (await plugin.installation_state())["repair"])
+            (folder / "game.exe").write_text("1.1")
+            linked = self.base / "linked"
+            linked.symlink_to(folder)
+            for change in [{"needs_verification": True}, {"version": "1.0"}, {"version": "0.9"},
+                           {"install_path": str(linked)}]:
+                manifest.write_text(json.dumps({"101": {**row, **change}}))
+                self.assertIn(key, (await plugin.installation_state())["repair"])
+            manifest.write_text(json.dumps({"101": row}))
+            game = next(g for g in (await plugin.library())["games"] if g["key"] == key)
+            self.assertTrue(game["installed"])
+            self.assertFalse(game["needsRepair"])
+            self.assertNotIn(key, json.loads(self.service.journal.read_text())["blocked"])
+
+    async def test_update_spawn_failure_restores_previous_state(self):
+        key = "legendary:101"
+        self.setup_update()
+        self.mock("spawn", AsyncMock(side_effect=FileNotFoundError()))
+        plan = await self.service.prepare_update(key)
+        await self.service.start_update(key, plan["token"])
+        await self.service.task
+        self.assertEqual(self.service.job["status"], "failed")
+        self.assertNotIn(key, json.loads(self.service.journal.read_text())["blocked"])
+
+    async def test_update_adapter_distinguishes_preflight_from_possible_writes(self):
+        key = "legendary:101"
+        folder, _ = self.setup_update()
+        package = self.home / "legendary"
+        package.mkdir()
+        (package / "__init__.py").write_text('__version__ = "0.21.1"')
+        (package / "cli.py").write_text("""
+import os
+from types import SimpleNamespace
+mode = os.environ["PHASE"]
+class LegendaryCore:
+    def prepare_download(self):
+        if mode == "network":
+            raise OSError()
+        return None, SimpleNamespace(dl_size=0 if mode == "zero" else 10), None
+    def check_installation_conditions(self):
+        return SimpleNamespace(failures=["space"] if mode == "space" else [])
+def main():
+    if mode == "login":
+        raise SystemExit(1)
+    core = LegendaryCore()
+    _, analysis, _ = core.prepare_download()
+    if analysis.dl_size and core.check_installation_conditions().failures:
+        raise SystemExit(1)
+    raise SystemExit(1)  # An error once files may have changed.
+""")
+        async def runner(cmd):
+            args = cmd[cmd.index("-I"):]
+            args[3] = str(self.home)
+            return await spawn([sys.executable, *args])
+
+        self.mock("spawn", runner)
+        for phase in ("login", "network", "space", "download", "login", "zero"):
+            with self.subTest(phase=phase), patch.dict(os.environ, {
+                "XDG_CACHE_HOME": str(self.home), "PHASE": phase,
+            }):
+                if phase == "zero":
+                    self.service.blocked.clear()
+                before = self.service.blocked.copy()
+                plan = await self.service.prepare_update(key)
+                await self.service.start_update(key, plan["token"])
+                await self.service.task
+                saved = json.loads(self.service.journal.read_text())["blocked"]
+                if phase in ("download", "zero"):
+                    self.assertIn(key, saved)
+                else:
+                    self.assertEqual(saved, before)
+                self.assertEqual(self.service.job["status"], "failed")
+        self.assertEqual((folder / "game.exe").read_text(), "1.0")
+
+    async def test_same_mount_path_on_another_device_cannot_replace_partial(self):
+        key = "legendary:101"
+        _, folder = await self.cancelled_partial(key)
+        original = self.service.partials[key].copy()
+        other = {**self.storage, "id": "internal", "path": str(self.home / "other")}
+        self.mock("drives", lambda _: [other, self.storage])
+        plan = await self.service.prepare(key)
+        ejected = self.base.rename(self.home / "ejected")
+        self.base.mkdir(parents=True)
+        real_stat = Path.stat
+
+        def swapped(path, *args, **kwargs):
+            result = real_stat(path, *args, **kwargs)
+            if path == self.base:
+                return os.stat_result((*result[:2], original["device"] + 1, *result[3:]))
+            return result
+
+        with patch.object(Path, "stat", swapped):
+            self.assertEqual(self.service.queue_drives(key), [])
+            self.service.queue = [{"id": "waiting", "key": "nile:101"}]
+            self.assertIn("error", await self.service.queue_install(key, "internal"))
+            self.service.queue.clear()
+            for drive in ("card", "internal"):
+                self.assertIn("error", await self.service.start(key, plan["token"], drive))
+            self.assertFalse(folder.exists())
+            self.assertEqual(json.loads(self.service.journal.read_text())["partials"][key], original)
+        # Device numbers can be reused after an eject. The filesystem differs.
+        with patch("os.statvfs") as statvfs:
+            statvfs.return_value.f_fsid = original["filesystem"] + 1
+            self.assertEqual(self.service.queue_drives(key), [])
+            self.assertIn("error", await self.service.start(key, plan["token"], "internal"))
+            self.assertNotIn(self.storage["id"], [d["id"] for d in (await self.service.prepare(key))["drives"]])
+        self.base.rmdir()
+        ejected.rename(self.base)
+        self.assertEqual(self.service.partial(key)["path"], str(folder))
+        (folder / "data.pak").unlink()
+        folder.rmdir()
+        self.assertEqual(self.service.queue_drives(key), [other, self.storage])
+
+    async def test_legacy_partial_gains_filesystem_identity_on_retry(self):
+        key = "legendary:101"
+        _, folder = await self.cancelled_partial(key)
+        self.service.partials[key].pop("filesystem")
+        self.service.save()
+        recovered = Downloads(self.home, self.home / "plugin")
+        self.addAsyncCleanup(recovered.close)
+        self.assertEqual(recovered.partial(key)["path"], str(folder))
+        plan = await recovered.prepare(key)
+        self.assertIn("job", await recovered.start(key, plan["token"], "card"))
+        await recovered.task
+        self.assertEqual(recovered.partials[key]["filesystem"], os.statvfs(folder).f_fsid)
+
+    async def test_queued_retry_preserves_original_partial_across_drives_and_reload(self):
+        key = "legendary:101"
+        _, folder = await self.cancelled_partial(key)
+        other = {**self.storage, "id": "internal", "path": str(self.home / "other")}
+        self.mock("drives", lambda _: [other, self.storage])
+        self.mock("QUEUE_DELAY", 0)
+        self.assertEqual(self.service.queue_drives(key), [self.storage])
+        self.assertEqual(self.service.queue_drives("nile:101"), [other, self.storage])
+        self.service.queue = [{"id": "waiting", "key": "nile:101"}]
+        self.assertIn("error", await self.service.queue_install(key, "internal"))
+        # A stale queue item must fail the final reservation too.
+        self.service.queue = [{"id": "old", "key": key, "title": "Test", "drive": "internal"}]
+        await self.service._advance_queue()
+        self.assertIn("original drive", self.service.skipped[0]["reason"])
+        self.assertFalse(Path(other["path"]).exists())
+        recovered = Downloads(self.home, self.home / "plugin")
+        self.addAsyncCleanup(recovered.close)
+        self.assertEqual(recovered.partial(key)["path"], str(folder))
+        self.assertTrue((folder / "data.pak").is_file())
+        with patch("py_modules.downloads.drives", return_value=[other]):
+            self.assertEqual(recovered.queue_drives(key), [])
+        plan = await recovered.prepare(key)
+        self.assertIn("error", await recovered.start(key, plan["token"], "internal"))
+        self.assertIn("job", await recovered.start(key, plan["token"], "card"))
+        await recovered.task
+        self.assertEqual(recovered.partial(key)["path"], str(folder))
+
+    async def test_epic_update_flow_and_safety_checks(self):
+        self.info.side_effect = self.update_info
+        folder = self.base / "Epic-101"
+        folder.mkdir(parents=True)
+        (folder / "game.exe").write_text("ok")
+        (self.root / INSTALLED_MANIFESTS["legendary"]).write_text(json.dumps({
+            "101": {"version": "1.0", "platform": "Windows", "install_path": str(folder)},
+        }))
+        assets = self.root / "legendaryConfig/legendary/assets.json"
+        assets.parent.mkdir(parents=True, exist_ok=True)
+        assets.write_text(json.dumps({"Windows": [{"app_name": "101", "build_version": "1.1"}]}))
+
+        # Non-Epic games are handed off to Heroic.
+        self.assertIn("Open Heroic", (await self.service.prepare_update("gog:101"))["error"])
+
+        # Running game is refused.
+        self.idle.return_value = {"legendary:101"}
+        self.assertIn("Exit the game", (await self.service.prepare_update("legendary:101"))["error"])
+        self.idle.return_value = set()
+
+        # Shared DLC folder is refused.
+        (self.root / INSTALLED_MANIFESTS["legendary"]).write_text(json.dumps({
+            "101": {"version": "1.0", "platform": "Windows", "install_path": str(folder)},
+            "dlc": {"version": "1.0", "platform": "Windows", "install_path": str(folder), "is_dlc": True},
+        }))
+        self.assertIn("DLC", (await self.service.prepare_update("legendary:101"))["error"])
+
+        # A folder registered through a link is handed off with an accurate reason.
+        linked = self.home / "linked-drive"
+        linked.symlink_to(self.base)
+        (self.root / INSTALLED_MANIFESTS["legendary"]).write_text(json.dumps({
+            "101": {"version": "1.0", "platform": "Windows", "install_path": str(linked / "Epic-101")},
+        }))
+        error = (await self.service.prepare_update("legendary:101"))["error"]
+        self.assertIn("linked folder", error)
+        self.assertNotIn("not found", error)
+
+        # Clean base-game update succeeds and never touches partials/blocked/kept.
+        (self.root / INSTALLED_MANIFESTS["legendary"]).write_text(json.dumps({
+            "101": {"version": "1.0", "platform": "Windows", "install_path": str(folder)},
+        }))
+        plan = await self.service.prepare_update("legendary:101")
+        self.assertEqual((plan["installed"], plan["latest"], plan["path"]), ("1.0", "1.1", str(folder)))
+        commands = []
+
+        async def runner(cmd):
+            commands.append(cmd)
+            (self.root / INSTALLED_MANIFESTS["legendary"]).write_text(json.dumps({
+                "101": {"version": "1.1", "platform": "Windows", "install_path": str(folder)},
+            }))
+            return await spawn([sys.executable, "-u", "-c", "print('Progress: 50% ETA: 00:01:00', flush=True)"])
+
+        self.mock("spawn", runner)
+        started = await self.service.start_update("legendary:101", plan["token"])
+        self.assertEqual(started["job"]["action"], "update")
+        await self.service.task
+        self.assertEqual(self.service.job["status"], "done")
+        self.assertEqual(self.service.partials, {})
+        self.assertEqual(self.service.blocked, {})
+        self.assertEqual(self.service.kept, {})
+        self.assertIn("update", commands[0])
+        self.assertIn("--update-only", commands[0])
+        self.assertIn("--skip-dlcs", commands[0])
+        self.assertIn("--skip-sdl", commands[0])
+
+    async def test_update_requires_the_confirmed_build_in_the_live_manifest(self):
+        self.info.side_effect = self.update_info
+        key = "legendary:101"
+        folder = self.base / "Epic-101"
+        folder.mkdir(parents=True)
+        (folder / "game.exe").touch()
+        manifest = self.root / INSTALLED_MANIFESTS["legendary"]
+        assets = manifest.with_name("assets.json")
+        initial = {"version": "1.0", "platform": "Windows", "install_path": str(folder)}
+        manifest.write_text(json.dumps({"101": initial}))
+        assets.write_text(json.dumps({"Windows": [{"app_name": "101", "build_version": "1.1"}]}))
+        self.idle.return_value = set()
+        plan = await self.service.prepare_update(key)
+        assets.write_text(json.dumps({"Windows": [{"app_name": "101", "build_version": "1.2"}]}))
+        with patch.object(self.service, "_download", new_callable=AsyncMock, return_value=0) as run:
+            self.assertIn("error", await self.service.start_update(key, plan["token"]))
+            run.assert_not_called()
+
+        for result in ({}, {"version": "1.1"}, {"version": "1.2", "needs_verification": True}):
+            with self.subTest(result=result):
+                manifest.write_text(json.dumps({"101": initial}))
+                plan = await self.service.prepare_update(key)
+
+                async def noop(_):
+                    manifest.write_text(json.dumps({"101": {**initial, **result}}))
+                    return 0
+
+                with patch.object(self.service, "_download", side_effect=noop):
+                    self.assertIn("job", await self.service.start_update(key, plan["token"]))
+                    await self.service.task
+                self.assertEqual(self.service.job["status"], "failed")
+                self.assertNotEqual(self.service.job["percent"], 100)
+                if result.get("needs_verification"):
+                    state = installation_state(self.cache, blocked=self.service.blocked)
+                    self.assertNotIn(key, state["installed"])
+                    self.assertEqual(state["repair"], [key])
+                    self.assertIn(key, installation_state(self.cache, include_empty=True)["installed"])
+                    self.assertIn("error", await self.service.prepare(key))
+                    self.assertNotIn(key, available_updates(self.root))
+                    recovered = Downloads(self.home, self.home / "plugin")
+                    self.addAsyncCleanup(recovered.close)
+                    game = next(g for g in snapshot(self.cache, blocked=recovered.blocked)["games"] if g["key"] == key)
+                    self.assertFalse(game["installed"])
+                    self.assertTrue(game["needsRepair"])
+                    manifest.write_text(json.dumps({"101": {**initial, "version": "1.2"}}))
+                    self.assertIn(key, installation_state(self.cache)["installed"])
+                    self.assertEqual(installation_state(self.cache)["repair"], [])
+
+    async def test_update_rechecks_registration_after_idle_probe(self):
+        self.info.side_effect = self.update_info
+        key = "legendary:101"
+        folder = self.base / "Epic-101"
+        other = self.base / "Moved"
+        for path in (folder, other):
+            path.mkdir(parents=True)
+            (path / "game.exe").touch()
+        manifest = self.root / INSTALLED_MANIFESTS["legendary"]
+        assets = manifest.with_name("assets.json")
+        assets.write_text(json.dumps({"Windows": [{"app_name": "101", "build_version": "1.1"}]}))
+        initial = {"version": "1.0", "platform": "Windows", "install_path": str(folder)}
+        for change in ({"install_path": str(other)}, {"version": "0.9"}, {"needs_verification": True}):
+            with self.subTest(change=change):
+                manifest.write_text(json.dumps({"101": initial}))
+                self.idle.side_effect = None
+                plan = await self.service.prepare_update(key)
+
+                async def change_during_probe(*_):
+                    manifest.write_text(json.dumps({"101": {**initial, **change}}))
+                    return set()
+
+                self.idle.side_effect = change_during_probe
+                with patch.object(self.service, "_download", return_value=0) as run:
+                    result = await self.service.start_update(key, plan["token"])
+                    if self.service.task:
+                        await self.service.task
+                    run.assert_not_called()
+                    self.assertIn("error", result)
+
+        # The journal write separates the start RPC from the runner task.
+        self.idle.side_effect = None
+        manifest.write_text(json.dumps({"101": initial}))
+        plan = await self.service.prepare_update(key)
+        with patch.object(self.service, "_download", return_value=0) as run:
+            self.assertIn("job", await self.service.start_update(key, plan["token"]))
+            assets.write_text(json.dumps({"Windows": [{"app_name": "101", "build_version": "1.2"}]}))
+            await self.service.task
+            run.assert_not_called()
+            self.assertEqual(self.service.job["status"], "failed")
+
+    async def test_update_refuses_folder_replacements_before_start_and_launch(self):
+        self.info.side_effect = self.update_info
+        key = "legendary:101"
+        manifest = self.root / INSTALLED_MANIFESTS["legendary"]
+        manifest.with_name("assets.json").write_text(json.dumps({
+            "Windows": [{"app_name": "101", "build_version": "1.1"}],
+        }))
+        self.idle.return_value = set()
+        for stage in ("before confirmation", "before launch", "linked before launch"):
+            with self.subTest(stage=stage), patch.object(self.service, "_download", return_value=0) as run:
+                folder = self.base / stage / "Epic-101"
+                original = folder.with_name("original")
+                folder.mkdir(parents=True)
+                (folder / "game.exe").touch()
+                manifest.write_text(json.dumps({"101": {"version": "1.0", "install_path": str(folder)}}))
+                plan = await self.service.prepare_update(key)
+                if stage != "before confirmation":
+                    self.assertIn("job", await self.service.start_update(key, plan["token"]))
+                folder.rename(original)
+                if stage == "linked before launch":
+                    folder.symlink_to(original)
+                else:
+                    folder.mkdir()
+                    (folder / "unrelated").touch()
+                if stage == "before confirmation":
+                    result = await self.service.start_update(key, plan["token"])
+                    if self.service.busy:
+                        await self.service.task
+                    self.assertIn("error", result)
+                else:
+                    await self.service.task
+                    self.assertEqual(self.service.job["status"], "failed")
+                run.assert_not_called()
+
+    async def test_interrupted_update_recovers_without_blocking(self):
+        folder = self.base / "Epic-101"
+        folder.mkdir(parents=True)
+        (folder / "game.exe").write_text("ok")
+        (self.root / INSTALLED_MANIFESTS["legendary"]).write_text(json.dumps({
+            "101": {"version": "1.0", "platform": "Windows", "install_path": str(folder)},
+        }))
+        self.service.job = {"id": "u1", "key": "legendary:101", "action": "update", "status": "running"}
+        self.service.save()
+        restarted = Downloads(self.home, self.home / "plugin")
+        self.addAsyncCleanup(restarted.close)
+        self.assertEqual(restarted.job["status"], "interrupted")
+        self.assertIn("Update interrupted", restarted.job["message"])
+        self.assertEqual(restarted.blocked, {})
+
+    async def test_last_queued_game_stays_visible_and_removable_during_preparation(self):
+        service = self.service
+        service.job = {"id": "old", "status": "done", "key": "legendary:101"}
+        self.mock("QUEUE_DELAY", 0)
+        self.mock("spawn", lambda _: spawn([sys.executable, "-c", "pass"]))
+        for remove in (True, False):
+            item = {"id": "new", "key": "nile:101", "title": "Test", "drive": "card"}
+            service.queue = [item]
+            entered, release = asyncio.Event(), asyncio.Event()
+
+            async def slow_info(_):
+                entered.set()
+                await release.wait()
+                return self.info.return_value
+
+            self.info.side_effect = slow_info
+            service._schedule_queue()
+            await asyncio.wait_for(entered.wait(), 5)
+            state = service.queue_status()
+            self.assertEqual(state["queue"], [item])
+            self.assertEqual(state["job"]["id"], "old")
+            if remove:
+                service.remove_queued("new")
+            release.set()
+            await service._queue_task
+            self.assertEqual(service.queue_status()["queue"], [])
+            self.assertEqual(service.skipped, [])
+            if remove:
+                self.assertIsNone(service.task)
+                self.assertFalse(self.base.exists())
+            else:
+                self.assertEqual(service.queue_status()["job"]["key"], item["key"])
+                await service.task
+
+    async def test_queue_accepts_games_while_handing_over_to_the_next_download(self):
+        service = self.service
+        service.job = {"id": "old", "status": "done", "key": "legendary:101"}
+        self.mock("QUEUE_DELAY", 0)
+        self.mock("spawn", lambda _: spawn([sys.executable, "-c", "pass"]))
+        service.queue = [{"id": "next", "key": "nile:101", "title": "Test", "drive": "card"}]
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_info(_):
+            entered.set()
+            await release.wait()
+            return self.info.return_value
+
+        self.info.side_effect = slow_info
+        service._schedule_queue()
+        await asyncio.wait_for(entered.wait(), 5)
+        self.assertFalse(service.busy)
+        added = await service.queue_install("gog:101", "card")
+        self.assertIn("item", added)
+        self.assertEqual([item["key"] for item in added["queue"]], ["nile:101", "gog:101"])
+        release.set()
+        await service._queue_task
+        self.assertEqual(service.job["key"], "nile:101")
+        await service.task
+
+    async def test_shutdown_during_queue_reservation_allows_retry_after_reload(self):
+        key = "nile:101"
+        self.mock("QUEUE_DELAY", 0)
+        self.service.queue = [{"id": "queued", "key": key, "drive": "card"}]
+        reserved, release = threading.Event(), threading.Event()
+        reserve = self.service._reserve
+
+        def pause_after_creation(*args):
+            result = reserve(*args)
+            reserved.set()
+            release.wait(5)
+            return result
+
+        with patch.object(self.service, "_reserve", side_effect=pause_after_creation):
+            self.service._schedule_queue()
+            self.assertTrue(await asyncio.to_thread(reserved.wait, 5))
+            closing = asyncio.create_task(self.service.close())
+            await asyncio.sleep(0)  # Let close request cancellation while the worker owns the folder.
+            release.set()
+            await asyncio.wait_for(closing, 5)
+        self.assertIsNone(self.service.task)
+        self.assertFalse((self.base / "Amazon-101").exists())
+        self.service = Downloads(self.home, self.home / "plugin")
+        self.addAsyncCleanup(self.service.close)
+        self.mock("spawn", lambda _: spawn([sys.executable, "-c", "pass"]))
+        await self.start(key)
+        await self.service.task
+
+    async def test_concurrent_additions_cannot_queue_a_game_twice_or_exceed_capacity(self):
+        service = self.service
+        done = asyncio.Event()
+        service.task = asyncio.create_task(done.wait())
+        service.job = {"id": "old", "status": "running", "key": "legendary:101"}
+        try:
+            for key, message in (("nile:101", "already in"), ("gog:101", "full")):
+                barrier = threading.Barrier(2, timeout=5)
+
+                def together(_):
+                    barrier.wait()
+                    return [self.storage]
+
+                self.mock("drives", together)
+                with patch("py_modules.downloads.MAX_QUEUE", 1):
+                    results = await asyncio.gather(service.queue_install("nile:101", "card"),
+                                                   service.queue_install(key, "card"))
+                self.assertEqual(len(service.queue), 1)
+                self.assertEqual(sum("item" in r for r in results), 1)
+                self.assertIn(message, next(r["error"] for r in results if "error" in r))
+                service.remove_queued(service.queue[0]["id"])
+        finally:
+            done.set()
+            await service.task
+
+    async def test_queue_request_that_finishes_validation_after_transfer_still_starts(self):
+        service = self.service
+        done = asyncio.Event()
+        service.task = asyncio.create_task(done.wait())
+        service.job = {"id": "old", "status": "running", "key": "legendary:101"}
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_drives(_):
+            entered.set()
+            release.wait(5)
+            return [self.storage]
+
+        self.mock("QUEUE_DELAY", 0)
+        self.mock("drives", slow_drives)
+        self.mock("spawn", lambda _: spawn([sys.executable, "-c", "pass"]))
+        pending = asyncio.create_task(service.queue_install("nile:101", "card"))
+        self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+        done.set()
+        await service.task
+        service.job["status"] = "done"
+        service._schedule_queue()
+        release.set()
+        self.assertIn("item", await pending)
+        self.assertIsNotNone(service._queue_task)
+        await service._queue_task
+        self.assertEqual(service.job["key"], "nile:101")
+        await service.task
+
+    async def test_download_queue_advances_revalidates_and_skips_bad_items(self):
+        (self.cache / "legendary_library.json").write_text(json.dumps({"library": [
+            {"title": "One", "app_name": "101"},
+            {"title": "Two", "app_name": "102"},
+            {"title": "Three", "app_name": "103"},
+        ]}))
+        # Idle queue request is refused.
+        self.assertIn("Nothing is downloading", (await self.service.queue_install("legendary:102", "card"))["error"])
+
+        gate = asyncio.Event()
+        ran = []
+
+        async def runner(cmd):
+            ran.append(cmd)
+            app_id = cmd[cmd.index("install") + 1]
+            folder = self.base / f"Epic-{app_id}"
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "game.bin").write_text("ok")
+            manifest = self.root / INSTALLED_MANIFESTS["legendary"]
+            data = json.loads(manifest.read_text())
+            data[app_id] = {"install_path": str(folder)}
+            manifest.write_text(json.dumps(data))
+            if app_id == "101":
+                await gate.wait()
+            return await spawn([sys.executable, "-c", "pass"])
+
+        self.mock("spawn", runner)
+        with patch("py_modules.downloads.QUEUE_DELAY", 0):
+            await self.start("legendary:101")
+            # Duplicate active game and unknown drive are refused.
+            self.assertIn("already downloading", (await self.service.queue_install("legendary:101", "card"))["error"])
+            self.assertIn("Storage changed", (await self.service.queue_install("legendary:102", "missing"))["error"])
+            added_two = await self.service.queue_install("legendary:102", "card")
+            added_three = await self.service.queue_install("legendary:103", "card")
+            self.assertEqual(len(added_three["queue"]), 2)
+            # Duplicate queued game is refused.
+            self.assertIn("already in the download queue", (await self.service.queue_install("legendary:102", "card"))["error"])
+            # Mark 102 as already installed before it reaches the front -> must be skipped!
+            (self.root / INSTALLED_MANIFESTS["legendary"]).write_text(json.dumps({
+                "102": {"install_path": str(self.base / "Epic-102")},
+            }))
+            gate.set()
+            await self.service.task
+            await self.service._queue_task
+            if self.service.task:
+                await self.service.task
+            status = self.service.queue_status()
+            self.assertEqual(status["queue"], [])
+            self.assertEqual(len(status["skipped"]), 1)
+            self.assertEqual(status["skipped"][0]["key"], "legendary:102")
+            self.assertEqual(self.service.job["key"], "legendary:103")
+            self.assertEqual(self.service.job["status"], "done")
+            self.assertEqual(self.service.clear_skipped()["skipped"], [])
+            self.assertIsNotNone(added_two["item"]["id"])

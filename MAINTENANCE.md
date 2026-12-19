@@ -45,6 +45,55 @@
 - `prepare_install` fetches sizes only. `start_install` consumes a five-minute
   plan and revalidates the game and storage. Paths and CLI arguments come from
   the backend. Never send raw CLI output or credentials to the frontend.
+- Native **Add to queue** must recheck the live shortcut at confirmation.
+  Keep the first queued item visible and removable while checking the store
+  and drive. Publish the job and queue in one `download_queue` response so
+  polling continues through the handoff. After asynchronous validation,
+  recheck duplicates and capacity, then start the queue if the transfer ended.
+  Between queued games no transfer runs, but the queue still accepts games and
+  the install dialog offers **Add to queue**, because Install is refused then.
+  If shutdown cancels a reservation, wait for its filesystem worker and
+  roll back only a newly created, unchanged, empty directory.
+  If polling skips a completion, reconcile the previous key against live
+  registrations when the job ID changes. Keep the normal ownership checks.
+  Native Install must pass the refreshed game to the dialog so a newly
+  detected repair cannot launch the ordinary installation fallback.
+- Epic updates must still match the confirmed path, device, inode, installed version and
+  target build after the Heroic process check and again before launching
+  Legendary. Run Legendary info to refresh the assets and obtain the live
+  manifest version and build ID before confirmation. Legendary fetches its
+  own manifest again during update. Keep the check in `EPIC_UPDATE` inside
+  the Heroic Flatpak, before the CLI receives that manifest. This adapter
+  targets Legendary 0.21.1. Verify its manifest and downloader call order
+  before supporting another version. Exit codes 42 and 43 indicate a changed
+  build or unsupported runner. Code 44 indicates a startup or requirements
+  failure before any patching. Restore the previous recovery state for these
+  codes and a failed spawn, including an earlier interruption on retry.
+  Legendary can remove untagged files immediately after a zero-byte analysis.
+  For other downloads it can write after installation requirements pass.
+  An unknown exit or missing progress output does not prove files are safe.
+  After Legendary exits, reread the registration and
+  require the target build in the same nonempty folder with no pending
+  verification. An exit code alone cannot confirm an update.
+  Refuse a registration path that goes through a symlink, and say so: the
+  dialog then offers Heroic. Never report it as a missing folder.
+  Block Play for that key in both browsers during startup, running and
+  cancellation. Recheck the job before launching. A Legendary registration
+  with `needs_verification` must show repair, including after a reload.
+  Before launching a patch, persist the installed version and directory
+  identity under `blocked` in downloads.json. Mixed-version files can remain
+  even without a verification flag. Keep Play disabled across dismissal and
+  reload. Allow **Retry update** only for interrupted patches with a valid
+  update. A verified retry or a changed, healthy version in the same folder
+  restores Play. When idle, retire verified external repairs from the journal
+  on a library or installation refresh. For a replacement folder, require
+  a changed version matching the current Windows asset, a nonempty directory
+  without symlinks in its path and no verification flag.
+  Treat a fresh install with this flag as incomplete even after a successful exit.
+  Keep it visible to the raw registration checks that protect files.
+  Apply early GOG check results after the in-flight library scan publishes its games.
+  Retry GOG checks every 30 minutes and on manual refresh. The backend
+  limits requests per build to six hours after success and 30 minutes after failure.
 - Gaming Mode keeps a Heroic Flatpak alive for a game launched with `--no-gui`.
   `require_idle` checks the sandbox command and installed identity, allowing
   the game's portal helpers alongside it. Plain launcher sessions, standalone
@@ -56,6 +105,12 @@
   Check the per-drive `spaceNeeded` estimate at preparation and again at start.
   Count allocated file data only in the recorded directory on the original
   device. The runner determines which files it can actually reuse.
+  The journal tracks one partial per game. Restrict queue choices to its
+  original drive, and recheck the exact path at reservation for both queued
+  and direct installs. Never replace that record with a different destination.
+  Before treating a missing folder as manually removed, match the parent
+  device and recorded filesystem ID. A different card may use the same mount
+  path and device number. Older records gain the filesystem ID on retry.
 - Epic and Amazon may write a registration before the runner exits. During
   transfer, the journal blocks that key from appearing playable. On failure it
   records a hash of the game's registration if present. If the manifest is
@@ -75,7 +130,22 @@
   it last so an interrupted removal can be retried. Unlike Heroic, it doesn't run
   `unins000.exe` in the Wine prefix, so GOG registry entries stay there.
 - `downloads.json` records folders with files left by an uninstall under `kept`.
-  A reinstall may reuse them, but they don't count as a partial download.
+  A reinstall may reuse them. Even if a failed retry also records the same
+  directory under `partials`, exclude it from space credits and deletion.
+  Pin the original directory across the Heroic process check. Revalidate
+  the device, inode, registrations and queues before deleting through an
+  open directory descriptor. Never follow symlinks to remove their targets.
+  Only newly created partial folders receive a random ownership marker in
+  the `user.decky-heroic-integration.partial` extended attribute. Require the
+  journal's marker on the opened directory. Old records and filesystems
+  without extended attributes remain eligible for retry only.
+  Record newly created GOG support folders separately in `support_partials`.
+  Partial cleanup must preserve pre-existing, replaced and unmarked support
+  folders. Check both locations against all live registrations and recheck
+  before descending into either directory.
+  Check Linux mountinfo for the whole tree before deletion, including GOG
+  support files. Verify mount IDs when descending through open directories,
+  including during GOG uninstall. Refuse bind mounts even on the same device.
 - Check [Heroic’s GOG install schema](https://github.com/Heroic-Games-Launcher/HeroicGamesLauncher/blob/v2.22.4/src/backend/storeManagers/gog/games.ts#L408-L462)
   before enabling other builds. Verify GOGDL's completion manifest, the optional
   recovery backup and a cold Heroic launch. Heroic can rewrite identical GOG
@@ -96,8 +166,17 @@
 - A new shortcut gains ownership only after creation and verification. A scan can keep ownership for the same ID or drop it when the ID changes. Catalogue responses cannot assert ownership.
 - A missing or timed-out details callback blocks creation and bulk work. Bulk sync rechecks Steam if new IDs appear outside the batch. Multiple shortcuts matching the same Heroic key are skipped. Refresh after resolving duplicates in Steam.
 - Automatic launch-option edits require the exact command generated for the opposite installation state. Cleanup takes the intersection of the displayed and refreshed selections, verifies each shortcut again and skips customised commands. A user can still explicitly reapply artwork to a linked shortcut.
+- **Remove Uninstalled Synced** excludes games awaiting repair. Check this when counting, after refresh and again when Steam returns the shortcut details.
 - Duplicate review requires a matching catalogue AppID, an alternative copy and explicit confirmation. Recheck the selected shortcut and the retained copy after refreshing. Bulk sync never removes entries or redirects one store's shortcut to another store.
 - The plugin cannot distinguish a replacement that reuses the same ID and identical launch details, or reconstruct ownership already misrecorded in older builds. Check old managed entries before using cleanup.
+- Explicit sync exclusions apply to both bulk modes, including installed games. An explicit allow bypasses the extra-title filter. Both flags default to false for undecided games. Older databases retain skips and gain `allow_sync` with a default of 0. Catalogue responses, including delayed Match Library batches, must preserve current manual matches and sync preferences.
+- Match backups (`MatchBackups` in `py_modules/backups.py`, `Storage.restore_matches`) hold manual matches, “no Steam match”, automatic matches and explicit sync preferences. Never write or restore shortcut IDs or `managed_by_plugin` from a file. Restore keeps current manual and sync choices, fills only unchecked games with automatic matches and stops if the safety backup fails. Both backup formats check the encoded size against the reader's limit before writing or pruning.
+- Automatic match backups need the home Decky reports (`_known_user_home`). They run at startup, a minute after a foreground decision changes, when the Match Library worker finishes even with no UI polling, and on unload if a save is pending.
+- Keep backup filenames ordered across backwards clock changes. Read the new safety backup before restoring. The payload records the real save time.
+- Re-match limits both phases to current ambiguous and unmatched games without a sync exclusion. Refresh their Steam search queries and keep previous decisions on failure or cancellation.
+  Check sync exclusions in the database write itself and again before each details request, including retries.
+  Reject malformed Steam search responses before caching them. Check cancellation
+  after each search and before saving a match, including the last game.
 
 ## Device checks
 
@@ -111,6 +190,15 @@ Use disposable shortcuts. Note existing artwork, controller profiles and launch 
 6. Reload the plugin and restart Steam. Check Home, both library collections, manual matches, launch options and a normal Steam game again.
 7. Sync a Heroic game also owned on Steam with the Steam copy uninstalled. Repeat with Steam Families. Confirm the skip count, then explicitly add the Heroic version and confirm the next sync reuses it.
 8. Sync two Heroic copies of one release twice. Confirm a single new shortcut. Explicitly add the other copy, open duplicate review and cancel. Repeat with a disposable shortcut and confirm only the selected entry disappears.
+9. Queue a second game from Steam. Verify it stays in Quick Access through preparation, then has progress and cancellation controls. Repeat and remove the waiting item. Confirm it never starts. With a disposable Epic game, check that a successful update installs the version shown in the dialog.
+10. Skip an installed game and allow an uninstalled soundtrack during Match Library. Wait for matching to finish, refresh and run both sync modes. Verify the choices persist, including after restoring an older match backup. Check that existing shortcut IDs and launch options are unchanged.
+11. During an Epic update, check Play in both browsers for the updating game and an unrelated game. Confirm only the updating game is blocked. Check repair and recovery with a disposable registration that requires verification.
+12. Cancel a disposable install, reload the plugin and check partial cleanup on the original drive. Replacing that folder or adding a nested mount must hide cleanup. Use only empty test mounts. Verify a queued failure leaves the previous successful game's managed shortcut with `--no-gui`.
+13. Cancel a disposable Epic update after progress begins. Dismiss the message and reload. Both browsers must offer **Retry update** and keep Play unavailable. Finish the update and check that Play returns.
+14. Cancel a disposable install on microSD. During another transfer, queue the cancelled game. Only the original drive should be offered. With the card disconnected, queuing must be unavailable. Reconnect it and check that the same folder can still be retried.
+15. Interrupt a disposable Epic update, complete it in Heroic and refresh. Move the game in Heroic, refresh and reload. Play should remain available. Repeat with a fresh installation of the current version in another folder.
+16. Disconnect the network after opening an Epic update confirmation. A refusal before patching should leave a previously playable game playable. Repeat during a retry and confirm the earlier repair warning remains.
+17. If available, swap the card from step 14 for a different card with the same mount name. Check that neither direct nor queued retries can replace the partial. Reinsert the original and check retry and cleanup.
 
 ### GOG and Amazon launch checks
 

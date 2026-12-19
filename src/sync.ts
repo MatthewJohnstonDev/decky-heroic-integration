@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 import { api } from "./api";
 import { indexSteamLibrary, type NativeSteamHost } from "./nativeSteam";
 import { compareCopies, indexHeroicCopies, releaseId } from "./releases";
+import type { IdentityMapping } from "./types";
 import {
   batchLibraryUpdates,
   getSession,
@@ -31,11 +32,28 @@ export type SyncProgress = {
   reused: number;
   skippedSteam: number;
   skippedCopies: number;
+  skippedExtras: number;
   enriched: number;
   removed: number;
   failed: number;
   currentTitle: string;
 };
+
+const NON_GAME_EXTRA_RE =
+  /\b(modkit|devkit|sdk|pre[- ]game editor|in[- ]game editor|resource archiver|soundtrack|ost|artbook|art book|dedicated server|test branch|public testing|experimental|legacy mode)\b|beta$/i;
+
+export function isNonGameExtra(game: Pick<Game, "title">): boolean {
+  return NON_GAME_EXTRA_RE.test(game.title);
+}
+
+export function skippedInBulkSync(
+  game: Game,
+  mapping: IdentityMapping | null | undefined,
+  hasShortcut: boolean,
+): boolean {
+  if (mapping?.skipSync) return true;
+  return !hasShortcut && !game.installed && !mapping?.allowSync && isNonGameExtra(game);
+}
 
 export type CancelToken = { cancelled: boolean };
 type ProgressHandler = (progress: SyncProgress) => void;
@@ -104,6 +122,7 @@ async function runBatch(
       reused: 0,
       skippedSteam: 0,
       skippedCopies: 0,
+      skippedExtras: 0,
       enriched: 0,
       removed: 0,
       failed: 0,
@@ -172,6 +191,10 @@ export function syncHeroicLibraryToSteam(
     async (game, scan, progress, signal) => {
       const key = heroicKeyOf(game);
       const { settings, mappings } = getSession();
+      if (skippedInBulkSync(game, mappings[key], !!scan.games[key])) {
+        progress.skippedExtras++;
+        return;
+      }
       // Resolve the catalogue identity before creating anything, even on the
       // first sync. An explicit Heroic shortcut always remains a separate copy.
       if (
@@ -194,8 +217,13 @@ export function syncHeroicLibraryToSteam(
       const live = getSession().gamesByKey.get(key);
       if (!live || (mode === "installed" && !live.installed)) return;
       const result = await linkShortcut(host, live, true, scan, (current) => {
-        inventory(current);
         const mapping = getSession().mappings[key];
+        // A user can change their preference during matching or a Steam rescan.
+        if (skippedInBulkSync(live, mapping, false)) {
+          progress.skippedExtras++;
+          return false;
+        }
+        inventory(current);
         if (steam.includes(live, mapping)) {
           progress.skippedSteam++;
           copies.record(live, mapping);

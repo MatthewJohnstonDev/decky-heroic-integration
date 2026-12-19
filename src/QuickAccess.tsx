@@ -10,6 +10,9 @@ import {
 } from "./nativeSteam";
 import { DownloadRow, showInstaller } from "./InstallDialog";
 import { showUninstaller } from "./UninstallDialog";
+import { showUpdater } from "./UpdateDialog";
+import { refreshUpdates } from "./downloads";
+import { useUpdating } from "./downloadState";
 import { api, type BackupSummary } from "./api";
 import {
   autoBackupCollections,
@@ -23,18 +26,23 @@ import {
   Navigation,
   PanelSection,
   PanelSectionRow,
-  ToggleField,
 } from "@decky/ui";
 import { Component, type ReactNode, useEffect, useState } from "react";
 import {
   refreshLibrarySession,
+  sessionSignal,
   setPendingGameKey,
   updateMappingInSession,
-  updateSettingsInSession,
   useLibrarySession,
 } from "./session";
 import { Browser, defaults } from "./browser";
-import { heroicKeyOf, type Game, type Host } from "./steam";
+import { showSettings } from "./SettingsModal";
+import {
+  heroicKeyOf,
+  openHeroicLauncher,
+  type Game,
+  type Host,
+} from "./steam";
 import { managedGames, performShortcutAction } from "./shortcuts";
 import {
   duplicateShortcuts,
@@ -42,6 +50,7 @@ import {
   isSyncRunning,
   removeDuplicateShortcut,
   removeManagedHeroicShortcuts,
+  skippedInBulkSync,
   syncHeroicLibraryToSteam,
   useSyncState,
   type CancelToken,
@@ -57,6 +66,10 @@ function Library({ host }: { host: Host }) {
   const game =
     selected &&
     session.games.find((g) => heroicKeyOf(g) === heroicKeyOf(selected));
+  const updating = useUpdating(game ? heroicKeyOf(game) : "");
+  const skipped = game && skippedInBulkSync(
+    game, session.mappings[heroicKeyOf(game)], !!session.liveShortcuts[heroicKeyOf(game)],
+  );
   const [busy, setBusy] = useState(!session.loaded && !isSyncRunning());
   const [message, status] = useState("");
   const [checked, check] = useState<number | null | undefined>();
@@ -131,6 +144,9 @@ function Library({ host }: { host: Host }) {
           (res.skippedSteam ? `, ${res.skippedSteam} already in Steam` : "") +
           (res.skippedCopies
             ? `, ${res.skippedCopies} duplicate Heroic ${res.skippedCopies === 1 ? "copy" : "copies"} skipped`
+            : "") +
+          (res.skippedExtras
+            ? `, ${res.skippedExtras} non-game extra${res.skippedExtras === 1 ? "" : "s"} skipped`
             : "") +
           (res.enriched ? `, ${res.enriched} matched` : "") +
           (res.failed ? `, ${res.failed} failed` : "") +
@@ -282,29 +298,42 @@ function Library({ host }: { host: Host }) {
     }
   }
 
-  async function toggleNativeInjection(enabled: boolean) {
+  async function openHeroic() {
+    setBusy(true);
+    status("");
     try {
-      await updateSettingsInSession({ injectIntoNativeLibrary: enabled });
-      status(
-        enabled
-          ? "Heroic games now appear inline in Steam All Games & Installed."
-          : "Inline Steam Library injection paused.",
+      const opened = await openHeroicLauncher(
+        host,
+        session.heroicLauncherAppId,
+        sessionSignal(),
       );
-    } catch {
-      status("Could not save native injection setting.");
+      status(opened.message);
+    } catch (e) {
+      status(e instanceof Error ? e.message : "Could not open Heroic.");
+    } finally {
+      setBusy(false);
     }
   }
 
-  async function toggleSteamPlatform(enabled: boolean) {
+  async function toggleSkipSync() {
+    if (!game) return;
+    setBusy(true);
+    status("");
+    const key = heroicKeyOf(game);
+    const nextSkip = !skipped;
     try {
-      await updateSettingsInSession({ treatAsSteamPlatform: enabled });
+      const res = await api.setSkipSync([key], nextSkip);
+      const updated = res.mappings[key];
+      if (updated) updateMappingInSession(updated, null, "sync");
       status(
-        enabled
-          ? "Heroic games now report Platform: Steam with accurate installed state."
-          : "Heroic games restored to standard Non-Steam platform metadata.",
+        nextSkip
+          ? "Skipped from future bulk Steam syncs."
+          : "Allowed in bulk Steam syncs again.",
       );
     } catch {
-      status("Could not save platform metadata setting.");
+      status("Could not update sync exclusion.");
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -504,41 +533,6 @@ function Library({ host }: { host: Host }) {
             </div>
           </PanelSectionRow>
           <PanelSectionRow>
-            <ToggleField
-              label="Inject into Steam All Games & Installed"
-              description="Shows synced Heroic games directly inline with native Steam games."
-              checked={session.settings.injectIntoNativeLibrary}
-              disabled={effectiveBusy}
-              onChange={(v) => void toggleNativeInjection(v)}
-            />
-          </PanelSectionRow>
-          <PanelSectionRow>
-            <ToggleField
-              label="Set Platform Metadata to Steam"
-              description="Marks synced Heroic games as Steam platform with accurate Installed/Uninstalled state (works with TabMaster)."
-              checked={session.settings.treatAsSteamPlatform}
-              disabled={
-                effectiveBusy || !session.settings.injectIntoNativeLibrary
-              }
-              onChange={(v) => void toggleSteamPlatform(v)}
-            />
-          </PanelSectionRow>
-
-          <PanelSectionRow>
-            <ToggleField
-              label="Auto-apply Steam & Heroic artwork"
-              description="Syncs vertical grid, hero banner, logo, and header art to synced shortcuts."
-              checked={session.settings.autoApplyArtwork}
-              disabled={effectiveBusy}
-              onChange={(v) =>
-                void updateSettingsInSession({ autoApplyArtwork: v }).catch(
-                  () => status("Could not save artwork setting."),
-                )
-              }
-            />
-          </PanelSectionRow>
-
-          <PanelSectionRow>
             <div style={{ fontSize: 12, color: "#b7cddd", lineHeight: 1.45 }}>
               Bulk sync skips games in your Steam library, including Steam
               Families, and adds one Heroic copy per game. You can add other
@@ -614,6 +608,7 @@ function Library({ host }: { host: Host }) {
               : "Open Heroic Library",
             () => openFullLibrary(),
           )}
+          {button("Settings & Diagnostics", () => showSettings(host), true)}
         </>
       )}
       {!game && games.length > 0 && (
@@ -640,7 +635,17 @@ function Library({ host }: { host: Host }) {
               <div style={{ fontSize: 19, fontWeight: 600, margin: "6px 0" }}>
                 {game.title}
               </div>
-              <div>{game.installed ? "Installed" : "Not installed"}</div>
+              <div>
+                {game.installed
+                  ? game.update
+                    ? "Installed · Update available"
+                    : "Installed"
+                  : game.needsRepair
+                    ? game.update === "plugin"
+                      ? "Update incomplete. Retry the update or repair the game in Heroic."
+                      : "Install incomplete. Heroic still lists it, so repair or uninstall it there."
+                    : "Not installed"}
+              </div>
               {(() => {
                 const m = session.mappings[heroicKeyOf(game)];
                 if (!m || m.matchSource === "unresolved") {
@@ -688,13 +693,17 @@ function Library({ host }: { host: Host }) {
               button("Add non-Steam shortcut", () => action("create"))
             ) : (
               <>
-                {button("Play through Heroic", () => action("play"))}
+                {updating ? (
+                  <PanelSectionRow>Updating. Play will be available when the update finishes.</PanelSectionRow>
+                ) : button("Play through Heroic", () => action("play"))}
                 {button("Open Steam game page", () => action("page"))}
               </>
             )
           ) : (
             <>
-              {button("Install", () => showInstaller({ host, game }))}
+              {game.needsRepair
+                ? button("Open Heroic to repair", () => void openHeroic())
+                : button("Install", () => showInstaller({ host, game }))}
               {session.liveShortcuts[heroicKeyOf(game)] &&
                 button("Open Steam game page", () => {
                   Navigation.Navigate(
@@ -704,9 +713,18 @@ function Library({ host }: { host: Host }) {
                 })}
             </>
           )}
+          {game.update === "plugin" && (game.installed || game.needsRepair)
+            ? button(game.needsRepair ? "Retry update" : "Update", () => showUpdater({ host, game }))
+            : game.installed && game.update === "heroic"
+              ? button("Update in Heroic", () => void openHeroic())
+              : null}
           {game.installed &&
             button("Uninstall", () => showUninstaller({ host, game }))}
           {button("Match Steam metadata", () => void matchSelectedInQam())}
+          {button(
+            skipped ? "Allow in Steam sync" : "Skip in Steam sync",
+            () => void toggleSkipSync(),
+          )}
           {button("Open Details & Steam Match", () => openFullLibrary(game))}
           {button("Back to library", () => show())}
         </>
@@ -724,7 +742,10 @@ function Library({ host }: { host: Host }) {
       {warnings.map((w) => (
         <p key={w}>{w}</p>
       ))}
-      {button("Refresh local cache", refresh)}
+      {button("Refresh local cache", async () => {
+        await refresh();
+        refreshUpdates();
+      })}
     </PanelSection>
   );
 }

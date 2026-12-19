@@ -1,6 +1,7 @@
 import { api } from "./api";
 import { installHeroicHandoff } from "./install";
 import { watchDownloads } from "./downloads";
+import { watchLibraryMatch } from "./libraryMatch";
 import { closeDialog } from "./modal";
 import { installDownloadsPage } from "./native/downloadsPage";
 import { definePlugin, routerHook } from "@decky/api";
@@ -22,6 +23,7 @@ import {
 } from "./nativeSteam";
 import { HEROIC_LIBRARY_ROUTE } from "./types";
 import { autoBackupCollections } from "./backupActions";
+import { clearHooks, forgetHook, hookReported, reportHook } from "./health";
 
 const host = window as unknown as NativeSteamHost;
 
@@ -32,8 +34,11 @@ export default definePlugin(() => {
   });
   const cleanups: (() => void)[] = [];
   function install(label: string, init: () => () => void) {
+    forgetHook(label);
     try {
       const remove = init();
+      // A hook may already have reported a missing Steam interface.
+      if (!hookReported(label)) reportHook(label, "ok");
       cleanups.push(() => {
         try {
           remove();
@@ -45,6 +50,7 @@ export default definePlugin(() => {
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      reportHook(label, "failed", message.slice(0, 200));
       void api
         .logDiagnostic(`Skipping ${label} hook: ${message}`)
         .catch(() => {});
@@ -54,6 +60,7 @@ export default definePlugin(() => {
   install("interop", () => installInteropBridge());
   install("collections", () => installNativeCollectionPatch(host));
   install("downloadStatus", () => watchDownloads(host));
+  install("libraryMatch", watchLibraryMatch);
   install("downloadsPage", installDownloadsPage);
   install("installer", () => closeDialog);
   install("installWizard", () => installHeroicHandoff(host));
@@ -92,6 +99,7 @@ export default definePlugin(() => {
       stopSession();
       for (const remove of cleanups.splice(0).reverse()) remove();
       setNativeDiagnosticLogger(null);
+      clearHooks();
     },
   };
 });

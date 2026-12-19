@@ -1,4 +1,9 @@
-import { api, type BackupSummary } from "./api";
+import {
+  api,
+  type BackupSummary,
+  type MatchBackupSummary,
+  type MatchRestoreResult,
+} from "./api";
 import {
   countAssignments,
   describeRestore,
@@ -12,6 +17,7 @@ import {
   refreshLibrarySession,
 } from "./session";
 import { heroicKeyOf, type Host } from "./steam";
+import type { IdentityMapping } from "./types";
 
 type AnyHost = Host & BackupHost;
 
@@ -106,4 +112,97 @@ export function formatBackupDate(iso: string): string {
         dateStyle: "medium",
         timeStyle: "short",
       });
+}
+
+// ---- Steam matches ----
+// The backend reads and restores the database itself. Restoring only adds:
+// a newer manual choice is kept, and shortcuts are never changed.
+
+export type MatchCounts = {
+  manual: number;
+  noMatch: number;
+  syncSkips: number;
+  syncAllows: number;
+  auto: number;
+};
+
+export function countMatchChoices(
+  mappings: Record<string, IdentityMapping>,
+): MatchCounts {
+  const counts: MatchCounts = { manual: 0, noMatch: 0, syncSkips: 0, syncAllows: 0, auto: 0 };
+  for (const m of Object.values(mappings)) {
+    if (m.matchSource === "manual" && m.steamAppId) counts.manual++;
+    else if (m.matchSource === "manual_unmatched") counts.noMatch++;
+    else if (m.matchSource === "auto" && m.steamAppId) counts.auto++;
+    if (m.skipSync) counts.syncSkips++;
+    else if (m.allowSync) counts.syncAllows++;
+  }
+  return counts;
+}
+
+function plural(n: number, one: string, many: string) {
+  return n ? `${n} ${n === 1 ? one : many}` : "";
+}
+
+function joinList(parts: string[]) {
+  return parts.length > 1
+    ? `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`
+    : parts.join("");
+}
+
+export function describeMatchCounts(c: MatchCounts): string {
+  const parts = [
+    plural(c.manual, "manual match", "manual matches"),
+    plural(c.noMatch, "“no Steam match” choice", "“no Steam match” choices"),
+    plural(c.syncSkips, "sync skip", "sync skips"),
+    plural(c.syncAllows, "item allowed in sync", "items allowed in sync"),
+    plural(c.auto, "automatic match", "automatic matches"),
+  ].filter(Boolean);
+  return parts.length ? joinList(parts) : "no Steam matches yet";
+}
+
+export async function backupMatches(): Promise<string> {
+  const res = await api.saveMatchBackup();
+  const error = failure(res);
+  if (error) return `Backup failed: ${error}`;
+  if ("skipped" in res && res.skipped) return "Backup skipped.";
+  const saved = res as MatchBackupSummary;
+  return saved.games
+    ? `Saved ${describeMatchCounts(saved)} to ${saved.path}`
+    : `Saved an empty backup to ${saved.path}. Match some games first.`;
+}
+
+export async function listMatchBackups(): Promise<{
+  directory: string;
+  backups: MatchBackupSummary[];
+}> {
+  const res = await api.listMatchBackups();
+  const error = failure(res);
+  if (error) throw Error(error);
+  return res as { directory: string; backups: MatchBackupSummary[] };
+}
+
+export function describeMatchRestore(r: MatchRestoreResult): string {
+  const restored = describeMatchCounts(r);
+  let text =
+    r.manual || r.noMatch || r.syncSkips || r.syncAllows || r.auto
+      ? `Restored ${restored}.`
+      : "Nothing new to restore.";
+  if (r.kept)
+    text += ` Kept ${r.kept} ${r.kept === 1 ? "choice" : "choices"} you changed since.`;
+  if (r.needDetails)
+    text += ` Steam details for ${plural(r.needDetails, "game", "games")} load when you open ${r.needDetails === 1 ? "it" : "them"}, or run Match Library.`;
+  return text;
+}
+
+export async function restoreMatches(
+  host: AnyHost,
+  location: string,
+): Promise<string> {
+  const res = await api.restoreMatchBackup(location);
+  const error = failure(res);
+  if (error) return `Restore failed: ${error}`;
+  // Library cards, filters and Steam pages read matches from the session.
+  await refreshLibrarySession(host);
+  return describeMatchRestore(res as MatchRestoreResult);
 }

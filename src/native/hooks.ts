@@ -1,4 +1,5 @@
 import type { Game } from "../types";
+import { reportHook } from "../health.ts";
 import type { NativeSteamHost } from "./host";
 import { optionalHostObject, safeWrapMethod } from "./patch.ts";
 import {
@@ -66,6 +67,12 @@ export function installStoreBuilderPatch(
   emitDiag(
     `Game Info Store URL builder: ${cleanup ? "patched" : "unavailable"}`,
   );
+  if (!cleanup)
+    reportHook(
+      "gameInfoStore",
+      "failed",
+      "Steam's store link builder was not found. Game Info links open the shortcut.",
+    );
   return cleanup ?? (() => {});
 }
 
@@ -139,7 +146,10 @@ export function installNativeAppDetailsPatch(
   host: NativeSteamHost,
 ): () => void {
   const ds = optionalHostObject(() => host?.appDetailsStore);
-  if (!ds) return () => {};
+  if (!ds) {
+    reportHook("appDetails", "failed", "Steam's game details store was not found.");
+    return () => {};
+  }
   const cleanups: (() => void)[] = [];
 
   const uDesc = safeWrapMethod(
@@ -207,6 +217,16 @@ export function installNativeAppDetailsPatch(
       },
   );
   if (uAssoc) cleanups.push(uAssoc);
+  if (!uDesc || !uAssoc) {
+    const missing = [!uDesc && "descriptions", !uAssoc && "developers"]
+      .filter(Boolean)
+      .join(" and ");
+    reportHook(
+      "appDetails",
+      uDesc || uAssoc ? "degraded" : "failed",
+      `Steam's game details changed. Heroic ${missing} are unavailable.`,
+    );
+  }
 
   return () => {
     for (let i = cleanups.length - 1; i >= 0; i--) {
@@ -267,6 +287,12 @@ export function installNativeInstallWizardPatch(
   const uninstall = wizard("OpenUninstallWizard", true);
   installAvailable = !!(app || install);
   emitDiag(`Install hooks manager=${!!app} wizard=${!!install}`);
+  if (!installAvailable)
+    reportHook(
+      "installWizard",
+      "failed",
+      "Steam's Install button can't open the Heroic installer. Install from Quick Access.",
+    );
   return () => {
     if (!active) return;
     active = false;

@@ -20,7 +20,8 @@ export function MatchModal({
 }: {
   game: Game;
   initialMapping: IdentityMapping | null;
-  onMatched: (mapping: IdentityMapping, metadata: SteamMetadata | null) => void;
+  /** `metadata` is undefined when the Steam match, and so its details, did not change. */
+  onMatched: (mapping: IdentityMapping, metadata?: SteamMetadata | null) => void;
   closeModal?: () => void;
 }) {
   const key = heroicKeyOf(game);
@@ -72,7 +73,7 @@ export function MatchModal({
     setNote(`Applying Steam match #${cand.steamAppId}…`);
     try {
       const res = await api.setManualMatch(key, cand.steamAppId, cand.title);
-      updateMappingInSession(res.mapping, res.metadata);
+      updateMappingInSession(res.mapping, res.metadata, "manual");
       onMatched(res.mapping, res.metadata);
       closeModal?.();
     } catch {
@@ -87,11 +88,29 @@ export function MatchModal({
     setNote("Clearing Steam catalogue match…");
     try {
       const res = await api.setManualMatch(key, null, null);
-      updateMappingInSession(res.mapping, null);
+      updateMappingInSession(res.mapping, null, "manual");
       onMatched(res.mapping, null);
       closeModal?.();
     } catch {
       setNote("Could not clear Steam match.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function skipFromSync() {
+    setBusy(true);
+    setNote("Skipping from Steam sync…");
+    try {
+      const res = await api.setSkipSync([key], true);
+      const updated = res.mappings[key];
+      if (updated) {
+        updateMappingInSession(updated, null, "sync");
+        onMatched(updated);
+      }
+      closeModal?.();
+    } catch {
+      setNote("Could not update sync exclusion.");
     } finally {
       setBusy(false);
     }
@@ -119,6 +138,7 @@ export function MatchModal({
         >
           <div style={{ flex: 1 }}>
             <TextField
+              placeholder="Search title, Steam AppID, or Store URL…"
               value={query}
               disabled={busy}
               onChange={(e) => setQuery(e.target.value)}
@@ -149,31 +169,70 @@ export function MatchModal({
               key={c.steamAppId}
               disabled={busy}
               onClick={() => void selectCandidate(c)}
-              style={{ textAlign: "left", padding: "10px 12px" }}
+              style={{ textAlign: "left", padding: "8px 12px" }}
             >
-              <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-                <strong>{c.title}</strong>
-                <span style={{ fontSize: 12, opacity: 0.85 }}>
-                  AppID {c.steamAppId} · {Math.round(c.score * 100)}%
-                </span>
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                {c.capsuleImage ? (
+                  <img
+                    src={c.capsuleImage}
+                    alt=""
+                    loading="lazy"
+                    style={{
+                      width: 96,
+                      height: 45,
+                      objectFit: "cover",
+                      borderRadius: 4,
+                      flexShrink: 0,
+                      background: "#182735",
+                    }}
+                  />
+                ) : (
+                  <div
+                    style={{
+                      width: 96,
+                      height: 45,
+                      borderRadius: 4,
+                      flexShrink: 0,
+                      background: "#182735",
+                    }}
+                  />
+                )}
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                    <strong>{c.title}</strong>
+                    <span style={{ fontSize: 12, opacity: 0.85, flexShrink: 0 }}>
+                      AppID {c.steamAppId} · {Math.round(c.score * 100)}%
+                    </span>
+                  </div>
+                  {((c.developers && c.developers.length > 0) || c.releaseYear) && (
+                    <div style={{ fontSize: 11, color: "#a9c4dc", marginTop: 2 }}>
+                      {[
+                        c.developers?.join(", "),
+                        c.releaseYear ? String(c.releaseYear) : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </div>
+                  )}
+                  {c.warnings && c.warnings.length > 0 && (
+                    <div style={{ fontSize: 11, color: "#ffd28a", marginTop: 4 }}>
+                      Note: {c.warnings.join(" · ")}
+                    </div>
+                  )}
+                  {c.reasons && c.reasons.length > 0 && (
+                    <div style={{ fontSize: 11, color: "#9ee2b5", marginTop: 2 }}>
+                      {c.reasons.join(" · ")}
+                    </div>
+                  )}
+                </div>
               </div>
-              {c.warnings && c.warnings.length > 0 && (
-                <div style={{ fontSize: 11, color: "#ffd28a", marginTop: 4 }}>
-                  Note: {c.warnings.join(" · ")}
-                </div>
-              )}
-              {c.reasons && c.reasons.length > 0 && (
-                <div style={{ fontSize: 11, color: "#9ee2b5", marginTop: 2 }}>
-                  {c.reasons.join(" · ")}
-                </div>
-              )}
             </DialogButton>
           ))}
         </Focusable>
 
         <Focusable
           flow-children="row"
-          style={{ display: "flex", justifyContent: "space-between", gap: 10 }}
+          style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}
         >
           <DialogButton
             disabled={busy}
@@ -181,6 +240,13 @@ export function MatchModal({
             style={{ width: "auto" }}
           >
             Use Heroic info only (Unmatch)
+          </DialogButton>
+          <DialogButton
+            disabled={busy}
+            onClick={() => void skipFromSync()}
+            style={{ width: "auto" }}
+          >
+            Not a game (Skip sync)
           </DialogButton>
           <DialogButton
             disabled={busy}

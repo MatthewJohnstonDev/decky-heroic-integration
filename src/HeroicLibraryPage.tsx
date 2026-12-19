@@ -1,18 +1,19 @@
+import { refreshUpdates } from "./downloads";
 import { filterLibrary, type LibraryOrder } from "./libraryFilter";
-import { api } from "./api";
 import {
-  DialogBody,
+  startLibraryMatch,
+  stopLibraryMatch,
+  useLibraryMatch,
+} from "./libraryMatch";
+import {
   DialogButton,
-  DialogHeader,
   DropdownItem,
   Focusable,
-  ModalRoot,
   Navigation,
-  showModal,
   TextField,
-  ToggleField,
 } from "@decky/ui";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { api } from "./api";
 import {
   mergeBatchMappingsInSession,
   refreshLibrarySession,
@@ -20,7 +21,9 @@ import {
   updateSettingsInSession,
   useLibrarySession,
 } from "./session";
+import { isNonGameExtra, skippedInBulkSync } from "./sync";
 import { GameDetailView } from "./GameDetailView";
+import { showSettings } from "./SettingsModal";
 import { heroicKeyOf, type Host } from "./steam";
 import {
   deckCompatColor,
@@ -30,13 +33,48 @@ import {
 } from "./styles";
 import type {
   Game,
-  HeroicCapabilities,
-  PluginSettings,
+  IdentityMapping,
+  LibraryMatchState,
   SteamMetadataSummary,
 } from "./types";
 
 type TabFilter = "all" | "installed" | "uninstalled";
 type StoreFilter = "All" | "Epic" | "GOG" | "Amazon";
+type MatchFilter = "any" | "review" | "unchecked" | "matched" | "skipped";
+type DeckFilter = "any" | "verified" | "playable";
+
+// Skipped as bulk sync, the detail view and Quick Access decide it.
+function matchState(
+  game: Game,
+  mapping: IdentityMapping | undefined,
+  hasShortcut: boolean,
+): MatchFilter {
+  if (skippedInBulkSync(game, mapping, hasShortcut)) return "skipped";
+  if (!mapping || mapping.matchSource === "unresolved") return "unchecked";
+  if (mapping.matchSource === "ambiguous" || mapping.matchSource === "unmatched")
+    return "review";
+  // A user's "no Steam match" choice needs no review.
+  return mapping.steamAppId ? "matched" : "any";
+}
+
+function matchProgress(job: LibraryMatchState) {
+  if (job.status !== "running" && job.status !== "stopping")
+    return job.message ?? "";
+  const step =
+    job.phase === "details"
+      ? `Getting Steam details: ${job.done ?? 0}/${job.total ?? 0}`
+      : `Matching with Steam: ${job.done ?? 0}/${job.total ?? 0}`;
+  return [
+    job.status === "stopping" ? `Stopping… ${step}` : step,
+    `${job.matched ?? 0} matched`,
+    `${job.review ?? 0} need review`,
+    job.waiting
+      ? `Steam asked for fewer requests. Resuming in ${job.waiting} s`
+      : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
 
 const PROTON_RANK: Record<string, number> = {
   Native: 6,
@@ -55,161 +93,40 @@ function chunk<T>(items: T[], size: number): T[][] {
   return rows;
 }
 
-function SettingsModal({
-  settings,
-  capabilities,
-  onSave,
-  onClearCache,
-  closeModal,
-}: {
-  settings: PluginSettings;
-  capabilities: HeroicCapabilities | null;
-  onSave: (patch: Partial<PluginSettings>) => Promise<void>;
-  onClearCache: () => Promise<void>;
-  closeModal?: () => void;
-}) {
-  const [local, setLocal] = useState<PluginSettings>(settings);
-  const [busy, setBusy] = useState(false);
-  const [note, setNote] = useState("");
-
-  async function apply(patch: Partial<PluginSettings>) {
-    const next = { ...local, ...patch };
-    setLocal(next);
-    setBusy(true);
-    setNote("");
-    try {
-      await onSave(patch);
-      setNote("Settings saved.");
-    } catch {
-      setLocal(local);
-      setNote("Could not save settings.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function clearCache() {
-    setBusy(true);
-    setNote("");
-    try {
-      await onClearCache();
-      setNote("Metadata cache cleared. Manual Steam matches were preserved.");
-    } catch {
-      setNote("Could not clear metadata cache.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  const cancel = () => {
-    if (!busy) closeModal?.();
-  };
-
-  return (
-    <ModalRoot
-      closeModal={cancel}
-      onCancel={cancel}
-      bCancelDisabled={busy}
-      bDisableBackgroundDismiss={busy}
-    >
-      <DialogHeader>Heroic Integration Settings & Diagnostics</DialogHeader>
-      <DialogBody>
-        {note && (
-          <div style={{ fontSize: 13, color: "#9ee2b5", marginBottom: 10 }}>
-            {note}
-          </div>
-        )}
-        <ToggleField
-          label="Auto-match Steam metadata on game view"
-          description="Only high-confidence unique matches are accepted automatically."
-          checked={local.autoMatchOnView}
-          disabled={busy}
-          onChange={(v) => void apply({ autoMatchOnView: v })}
-        />
-        <ToggleField
-          label="Apply artwork when creating Steam shortcuts"
-          description="Syncs grid capsule, hero banner, logo, and header art to new non-Steam shortcuts."
-          checked={local.autoApplyArtwork}
-          disabled={busy}
-          onChange={(v) => void apply({ autoApplyArtwork: v })}
-        />
-        <DropdownItem
-          label="Cards per row"
-          disabled={busy}
-          selectedOption={local.cardsPerRow}
-          rgOptions={[3, 4, 5].map((n) => ({ label: `${n} cards`, data: n }))}
-          onChange={(opt) => void apply({ cardsPerRow: Number(opt.data) })}
-        />
-
-        {capabilities && (
-          <div
-            style={{
-              marginTop: 12,
-              padding: 10,
-              borderRadius: 6,
-              background: "rgba(255,255,255,0.05)",
-              fontSize: 12,
-              color: "#b8cfe3",
-              lineHeight: 1.5,
-            }}
-          >
-            <div>
-              <strong>Heroic mode:</strong> {capabilities.installMode} (Flatpak:{" "}
-              {capabilities.flatpakDetected ? "Yes" : "No"}, Native:{" "}
-              {capabilities.nativeDetected ? "Yes" : "No"})
-            </div>
-            <div>
-              <strong>Install management:</strong> {capabilities.installMode === "flatpak"
-                ? "Background downloads using Heroic’s tools" : "Open Heroic to install"}
-            </div>
-            <div>
-              <strong>Stores cached:</strong>{" "}
-              {Object.entries(capabilities.stores)
-                .map(([name, st]) => `${name}: ${st.available ? "Ready" : "Missing"}`)
-                .join(" · ")}
-            </div>
-          </div>
-        )}
-
-        <Focusable
-          flow-children="row"
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            gap: 10,
-            marginTop: 14,
-          }}
-        >
-          <DialogButton
-            style={{ width: "auto" }}
-            disabled={busy}
-            onClick={() => void clearCache()}
-          >
-            Clear Metadata Cache
-          </DialogButton>
-          <DialogButton
-            style={{ width: "auto" }}
-            disabled={busy}
-            onClick={cancel}
-          >
-            Close
-          </DialogButton>
-        </Focusable>
-      </DialogBody>
-    </ModalRoot>
-  );
-}
-
 export function HeroicLibraryPage({ host }: { host: Host }) {
   const session = useLibrarySession();
   const [tab, setTab] = useState<TabFilter>(session.settings.defaultTab || "all");
+  // Settings may arrive after the page opens. Don't override a tab already chosen.
+  const tabChosen = useRef(session.loaded);
+  useEffect(() => {
+    if (session.loaded && !tabChosen.current) {
+      tabChosen.current = true;
+      setTab(session.settings.defaultTab || "all");
+    }
+  }, [session.loaded]);
+
+  function chooseTab(next: TabFilter) {
+    tabChosen.current = true;
+    setTab(next);
+    setVisibleCount(32);
+    if (session.loaded && session.settings.defaultTab !== next)
+      void updateSettingsInSession({ defaultTab: next }).catch(() => {});
+  }
   const [store, setStore] = useState<StoreFilter>("All");
   const [order, setOrder] = useState<LibraryOrder>("installed");
   const [query, setQuery] = useState("");
   const [visibleCount, setVisibleCount] = useState(32);
   const [selected, setSelected] = useState<Game | null>(null);
-  const [matchingBatch, setMatchingBatch] = useState(false);
-  const [batchNote, setBatchNote] = useState("");
+  const [matchFilter, setMatchFilter] = useState<MatchFilter>("any");
+  const [deckFilter, setDeckFilter] = useState<DeckFilter>("any");
+  const [matchError, setMatchError] = useState("");
+  const job = useLibraryMatch();
+  const matching = job?.status === "running" || job?.status === "stopping";
+  // Show a finished job's result only if it ran while this page was open.
+  const [watchedJob, setWatchedJob] = useState(() => (matching ? job.id : ""));
+  useEffect(() => {
+    if (matching && job.id !== watchedJob) setWatchedJob(job.id);
+  }, [matching, job?.id]);
 
   useEffect(() => {
     if (!session.loaded && !session.loading) {
@@ -246,6 +163,43 @@ export function HeroicLibraryPage({ host }: { host: Host }) {
     return session.metadataSummaries[String(mapping.steamAppId)] ?? null;
   }
 
+  function stateOf(game: Game) {
+    const key = heroicKeyOf(game);
+    return matchState(game, session.mappings[key], !!session.liveShortcuts[key]);
+  }
+
+  const matchCounts = useMemo(() => {
+    const totals = { review: 0, unchecked: 0, matched: 0, skipped: 0, any: 0 };
+    for (const g of session.games) totals[stateOf(g)]++;
+    return totals;
+  }, [session.games, session.mappings, session.liveShortcuts]);
+
+  const reviewExtras = useMemo(
+    () =>
+      session.games.filter((g) => {
+        const key = heroicKeyOf(g);
+        return (
+          !g.installed &&
+          !session.mappings[key]?.allowSync &&
+          stateOf(g) === "review" &&
+          isNonGameExtra(g)
+        );
+      }),
+    [session.games, session.mappings, session.liveShortcuts],
+  );
+
+  async function skipReviewExtras() {
+    if (!reviewExtras.length) return;
+    setMatchError("");
+    try {
+      const keys = reviewExtras.map(heroicKeyOf);
+      const res = await api.setSkipSync(keys, true);
+      mergeBatchMappingsInSession({ mappings: res.mappings, metadataSummaries: {} }, "sync");
+    } catch {
+      setMatchError("Could not update sync exclusions. Try again.");
+    }
+  }
+
   const filtered = useMemo(() => filterLibrary(session.games, {
     query,
     store: store === "All" ? undefined : store,
@@ -254,68 +208,39 @@ export function HeroicLibraryPage({ host }: { host: Host }) {
     rank: order === "reviews" ? game => summaryFor(game)?.reviews?.percent ?? -1
       : order === "protondb" ? game => PROTON_RANK[summaryFor(game)?.protonDb?.tier || ""] ?? 0
       : undefined,
-  }), [session.games, session.mappings, session.metadataSummaries, tab, store, order, query]);
+    include: matchFilter === "any" && deckFilter === "any" ? undefined : (game) => {
+      if (matchFilter !== "any" && stateOf(game) !== matchFilter) return false;
+      const deck = summaryFor(game)?.deckCompat?.category ?? 0;
+      return deckFilter === "any" || deck === 3 || (deckFilter === "playable" && deck === 2);
+    },
+  }), [session.games, session.mappings, session.liveShortcuts, session.metadataSummaries, tab, store, order, query, matchFilter, deckFilter]);
 
   const columns = Math.max(2, Math.min(6, session.settings.cardsPerRow || 4));
   const visibleGames = filtered.slice(0, visibleCount);
   const rows = useMemo(() => chunk(visibleGames, columns), [visibleGames, columns]);
 
   async function handleRefresh() {
-    setBatchNote("");
     await refreshLibrarySession(host);
+    refreshUpdates();
   }
 
-  async function handleMatchVisible() {
-    const unresolved = visibleGames
-      .map((g) => heroicKeyOf(g))
-      .filter((k) => {
-        const m = session.mappings[k];
-        return !m || m.matchSource === "unresolved";
-      })
-      .slice(0, 12);
-    if (!unresolved.length) {
-      setBatchNote("All visible games on this page have already been checked.");
-      return;
-    }
-    setMatchingBatch(true);
-    setBatchNote(`Matching ${unresolved.length} visible games against Steam…`);
+  async function toggleLibraryMatch() {
+    setMatchError("");
     try {
-      const res = await api.matchBatch(unresolved);
-      mergeBatchMappingsInSession(res);
-      setBatchNote(
-        `Matched ${res.matched} game${res.matched === 1 ? "" : "s"}` +
-          (res.ambiguous ? `, ${res.ambiguous} need manual selection` : "") +
-          (res.failed ? `, ${res.failed} failed` : "") +
-          ".",
-      );
+      if (matching) await stopLibraryMatch();
+      else await startLibraryMatch();
     } catch {
-      setBatchNote("Batch Steam matching failed. Try again shortly.");
-    } finally {
-      setMatchingBatch(false);
+      setMatchError("Could not reach the plugin backend. Try again.");
     }
-  }
-
-  function openSettingsModal() {
-    showModal(
-      <SettingsModal
-        settings={session.settings}
-        capabilities={session.capabilities}
-        onSave={async (patch) => {
-          await updateSettingsInSession(patch);
-        }}
-        onClearCache={async () => {
-          await api.clearMetadataCache();
-          await handleRefresh();
-        }}
-      />,
-    );
   }
 
   function resetFilters() {
-    setTab("all");
+    chooseTab("all");
     setStore("All");
     setOrder("installed");
     setQuery("");
+    setMatchFilter("any");
+    setDeckFilter("any");
     setVisibleCount(32);
   }
 
@@ -354,10 +279,17 @@ export function HeroicLibraryPage({ host }: { host: Host }) {
             <div style={{ display: "flex", gap: 8 }}>
               <DialogButton
                 className="dhi-btn-secondary"
-                disabled={session.loading || matchingBatch || !visibleGames.length}
-                onClick={() => void handleMatchVisible()}
+                disabled={
+                  job?.status === "stopping" ||
+                  (!matching && (session.loading || !session.games.length))
+                }
+                onClick={() => void toggleLibraryMatch()}
               >
-                {matchingBatch ? "Matching…" : "Match Visible"}
+                {job?.status === "stopping"
+                  ? "Stopping…"
+                  : matching
+                    ? "Stop Matching"
+                    : "Match Library"}
               </DialogButton>
               <DialogButton
                 className="dhi-btn-secondary"
@@ -368,14 +300,19 @@ export function HeroicLibraryPage({ host }: { host: Host }) {
               </DialogButton>
               <DialogButton
                 className="dhi-btn-secondary"
-                onClick={openSettingsModal}
+                onClick={() => showSettings(host)}
               >
                 Settings
               </DialogButton>
             </div>
           </Focusable>
 
-          {batchNote && <div className="dhi-status-banner">{batchNote}</div>}
+          {job && job.id === watchedJob && matchProgress(job) && (
+            <div className="dhi-status-banner" aria-live="polite">
+              {matchProgress(job)}
+            </div>
+          )}
+          {matchError && <div className="dhi-warning-banner">{matchError}</div>}
           {session.error && <div className="dhi-warning-banner">{session.error}</div>}
           {session.warnings.map((w) => (
             <div key={w} className="dhi-warning-banner">
@@ -396,10 +333,7 @@ export function HeroicLibraryPage({ host }: { host: Host }) {
                 <DialogButton
                   key={id}
                   className={`dhi-pill ${tab === id ? "dhi-pill-active" : ""}`}
-                  onClick={() => {
-                    setTab(id);
-                    setVisibleCount(32);
-                  }}
+                  onClick={() => chooseTab(id)}
                 >
                   {label}
                 </DialogButton>
@@ -449,12 +383,76 @@ export function HeroicLibraryPage({ host }: { host: Host }) {
                 onChange={(opt) => setOrder(opt.data as LibraryOrder)}
               />
             </div>
-            {(query || store !== "All" || tab !== "all" || order !== "installed") && (
+            {(query || store !== "All" || tab !== "all" || order !== "installed" ||
+              matchFilter !== "any" || deckFilter !== "any") && (
               <DialogButton className="dhi-btn-secondary" onClick={resetFilters}>
                 Reset
               </DialogButton>
             )}
           </Focusable>
+
+          <Focusable flow-children="row" className="dhi-toolbar">
+            <div style={{ minWidth: 240 }}>
+              <DropdownItem
+                label="Steam match"
+                selectedOption={matchFilter}
+                rgOptions={[
+                  { label: "Any", data: "any" },
+                  { label: `Needs review (${matchCounts.review})`, data: "review" },
+                  { label: `Not checked (${matchCounts.unchecked})`, data: "unchecked" },
+                  { label: `Matched (${matchCounts.matched})`, data: "matched" },
+                  { label: `Skipped from sync (${matchCounts.skipped})`, data: "skipped" },
+                ]}
+                onChange={(opt) => {
+                  setMatchFilter(opt.data as MatchFilter);
+                  setVisibleCount(32);
+                }}
+              />
+            </div>
+            <div style={{ minWidth: 240 }}>
+              <DropdownItem
+                label="Steam Deck"
+                selectedOption={deckFilter}
+                rgOptions={[
+                  { label: "Any", data: "any" },
+                  { label: "Verified", data: "verified" },
+                  { label: "Verified or Playable", data: "playable" },
+                ]}
+                onChange={(opt) => {
+                  setDeckFilter(opt.data as DeckFilter);
+                  setVisibleCount(32);
+                }}
+              />
+            </div>
+          </Focusable>
+
+          {matchFilter === "review" && reviewExtras.length > 0 && (
+            <Focusable
+              flow-children="row"
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 10,
+                marginBottom: 12,
+                padding: "8px 12px",
+                background: "#182735",
+                borderRadius: 6,
+              }}
+            >
+              <span style={{ fontSize: 13, color: "#dce8f4" }}>
+                {reviewExtras.length} tool/beta/soundtrack item
+                {reviewExtras.length === 1 ? "" : "s"} in Needs review.
+              </span>
+              <DialogButton
+                className="dhi-btn-secondary"
+                style={{ width: "auto" }}
+                onClick={() => void skipReviewExtras()}
+              >
+                Skip non-games from sync ({reviewExtras.length})
+              </DialogButton>
+            </Focusable>
+          )}
 
           <div style={{ fontSize: 12, color: "#9eb8cf", marginBottom: 12 }}>
             {session.loading && !session.games.length
@@ -507,6 +505,21 @@ export function HeroicLibraryPage({ host }: { host: Host }) {
                         {g.installed && (
                           <span className="dhi-badge dhi-badge-installed">
                             Installed
+                          </span>
+                        )}
+                        {g.installed && g.update && (
+                          <span className="dhi-badge" style={{ color: "#ffd28a" }}>
+                            Update
+                          </span>
+                        )}
+                        {stateOf(g) === "review" && (
+                          <span className="dhi-badge" style={{ color: "#ffd28a" }}>
+                            Review match
+                          </span>
+                        )}
+                        {stateOf(g) === "skipped" && (
+                          <span className="dhi-badge" style={{ color: "#a5bfd6" }}>
+                            Skipped
                           </span>
                         )}
                       </div>

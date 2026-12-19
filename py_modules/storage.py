@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 METADATA_TTL_SECONDS = 7 * 24 * 3600       # 7 days for store details/media
-REVIEWS_TTL_SECONDS = 24 * 3600            # 24 hours for reviews/compat
 SEARCH_CACHE_TTL_SECONDS = 7 * 24 * 3600   # 7 days for store search results
 MAX_METADATA_ROWS = 1500
 MAX_SEARCH_ROWS = 1000
@@ -20,8 +19,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "injectIntoNativeLibrary": True,
     "treatAsSteamPlatform": True,
     "cardsPerRow": 4,
-    "defaultTab": "all",
-    "showHeroicArtFallback": True,
+    "defaultTab": "all",  # The library page reopens on the last tab used.
 }
 
 ALLOWED_TABS = ("all", "installed", "uninstalled")
@@ -49,7 +47,29 @@ def sanitize_settings(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         "treatAsSteamPlatform": bool(merged.get("treatAsSteamPlatform", True)),
         "cardsPerRow": cards_int,
         "defaultTab": tab,
-        "showHeroicArtFallback": bool(merged.get("showHeroicArtFallback", True)),
+    }
+
+
+def metadata_summary(app_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
+    """The fields library cards and Steam's collections use."""
+    return {
+        "steamAppId": app_id,
+        "title": data.get("title"),
+        "shortDescription": data.get("shortDescription"),
+        "headerImage": data.get("headerImage"),
+        "capsuleImage": data.get("capsuleImage"),
+        "gridImage": data.get("gridImage"),
+        "reviews": data.get("reviews"),
+        "deckCompat": data.get("deckCompat"),
+        "protonDb": data.get("protonDb"),
+        "metacritic": data.get("metacritic"),
+        "genres": data.get("genres") or [],
+        "features": data.get("features") or [],
+        "developers": data.get("developers") or [],
+        "publishers": data.get("publishers") or [],
+        "releaseDate": data.get("releaseDate"),
+        "releaseYear": data.get("releaseYear"),
+        "releaseTimestamp": data.get("releaseTimestamp"),
     }
 
 
@@ -60,10 +80,13 @@ class Storage:
         self.db_path = Path(db_path)
         self._lock = threading.Lock()
         self._conn: Optional[sqlite3.Connection] = None
+        self._closed = False
 
     def _connect(self) -> sqlite3.Connection:
         if self._conn is not None:
             return self._conn
+        if self._closed:
+            raise sqlite3.ProgrammingError("Storage is closed")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         conn.row_factory = sqlite3.Row
@@ -79,6 +102,8 @@ class Storage:
                 steam_title TEXT,
                 shortcut_id INTEGER,
                 managed_by_plugin INTEGER NOT NULL DEFAULT 0,
+                skip_sync INTEGER NOT NULL DEFAULT 0,
+                allow_sync INTEGER NOT NULL DEFAULT 0,
                 candidates_json TEXT,
                 updated_at INTEGER NOT NULL
             );
@@ -110,12 +135,23 @@ class Storage:
             conn.execute(
                 "ALTER TABLE identity_mappings ADD COLUMN managed_by_plugin INTEGER NOT NULL DEFAULT 0"
             )
+        if "skip_sync" not in cols:
+            conn.execute(
+                "ALTER TABLE identity_mappings ADD COLUMN skip_sync INTEGER NOT NULL DEFAULT 0"
+            )
+        # In older databases skip_sync=0 also meant "no preference".
+        if "allow_sync" not in cols:
+            conn.execute(
+                "ALTER TABLE identity_mappings ADD COLUMN allow_sync INTEGER NOT NULL DEFAULT 0"
+            )
         conn.commit()
         self._conn = conn
         return conn
 
-    def close(self) -> None:
+    def close(self, final: bool = False) -> None:
+        """Close the connection. With `final`, never reopen it (plugin unload)."""
         with self._lock:
+            self._closed = self._closed or final
             if self._conn is not None:
                 self._conn.close()
                 self._conn = None
@@ -167,6 +203,8 @@ class Storage:
             "steamTitle": row["steam_title"],
             "shortcutId": row["shortcut_id"],
             "managedByPlugin": bool(row["managed_by_plugin"]) if "managed_by_plugin" in row.keys() else False,
+            "skipSync": bool(row["skip_sync"]),
+            "allowSync": bool(row["allow_sync"]),
             "candidates": candidates,
             "updatedAt": int(row["updated_at"]),
         }
@@ -194,36 +232,29 @@ class Storage:
         confidence: float,
         steam_title: Optional[str],
         candidates: List[Dict[str, Any]],
+        *, review_only: bool = False,
     ) -> Dict[str, Any]:
-        """Persist an automatic match ONLY if the user has not set a manual override."""
+        """Check manual overrides and re-match eligibility atomically with the write."""
         now = int(time.time())
         with self._lock:
             conn = self._connect()
-            existing = conn.execute(
-                "SELECT * FROM identity_mappings WHERE heroic_key = ?",
-                (heroic_key,),
-            ).fetchone()
-            if existing and existing["match_source"] in ("manual", "manual_unmatched"):
-                return self._row_to_mapping(existing)
-            shortcut_id = existing["shortcut_id"] if existing else None
-            managed = int(existing["managed_by_plugin"]) if existing else 0
             conn.execute(
                 """
-                INSERT OR REPLACE INTO identity_mappings
-                    (heroic_key, steam_app_id, match_source, confidence, steam_title, shortcut_id, managed_by_plugin, candidates_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO identity_mappings
+                    (heroic_key, steam_app_id, match_source, confidence, steam_title, candidates_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(heroic_key) DO UPDATE SET
+                    steam_app_id = excluded.steam_app_id,
+                    match_source = excluded.match_source,
+                    confidence = excluded.confidence,
+                    steam_title = excluded.steam_title,
+                    candidates_json = excluded.candidates_json,
+                    updated_at = excluded.updated_at
+                WHERE match_source NOT IN ('manual', 'manual_unmatched')
+                  AND (NOT ? OR (skip_sync = 0 AND match_source IN ('ambiguous', 'unmatched')))
                 """,
-                (
-                    heroic_key,
-                    steam_app_id,
-                    match_source,
-                    float(confidence),
-                    steam_title,
-                    shortcut_id,
-                    managed,
-                    json.dumps(candidates[:6]),
-                    now,
-                ),
+                (heroic_key, steam_app_id, match_source, float(confidence), steam_title,
+                 json.dumps(candidates[:6]), now, review_only),
             )
             conn.commit()
             row = conn.execute(
@@ -244,31 +275,10 @@ class Storage:
         confidence = 1.0 if steam_app_id is not None else 0.0
         with self._lock:
             conn = self._connect()
-            existing = conn.execute(
-                "SELECT shortcut_id, managed_by_plugin, candidates_json FROM identity_mappings WHERE heroic_key = ?",
-                (heroic_key,),
-            ).fetchone()
-            shortcut_id = existing["shortcut_id"] if existing else None
-            managed = int(existing["managed_by_plugin"]) if existing else 0
-            candidates_json = existing["candidates_json"] if existing else "[]"
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO identity_mappings
-                    (heroic_key, steam_app_id, match_source, confidence, steam_title, shortcut_id, managed_by_plugin, candidates_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    heroic_key,
-                    steam_app_id,
-                    source,
-                    confidence,
-                    steam_title if steam_app_id is not None else None,
-                    shortcut_id,
-                    managed,
-                    candidates_json,
-                    now,
-                ),
-            )
+            conn.execute(self._WRITE_MATCH, {
+                "key": heroic_key, "app": steam_app_id, "source": source, "confidence": confidence,
+                "title": steam_title if steam_app_id is not None else None, "now": now,
+            })
             conn.commit()
             row = conn.execute(
                 "SELECT * FROM identity_mappings WHERE heroic_key = ?",
@@ -357,28 +367,14 @@ class Storage:
                 if not isinstance(data, dict):
                     continue
                 app_id = int(row["steam_app_id"])
-                summaries[app_id] = {
-                    "steamAppId": app_id,
-                    "title": data.get("title"),
-                    "shortDescription": data.get("shortDescription"),
-                    "headerImage": data.get("headerImage"),
-                    "capsuleImage": data.get("capsuleImage"),
-                    "gridImage": data.get("gridImage"),
-                    "reviews": data.get("reviews"),
-                    "deckCompat": data.get("deckCompat"),
-                    "protonDb": data.get("protonDb"),
-                    "metacritic": data.get("metacritic"),
-                    "genres": data.get("genres") or [],
-                    "features": data.get("features") or [],
-                    "developers": data.get("developers") or [],
-                    "publishers": data.get("publishers") or [],
-                    "releaseDate": data.get("releaseDate"),
-                    "releaseYear": data.get("releaseYear"),
-                    "releaseTimestamp": data.get("releaseTimestamp"),
-                }
+                summaries[app_id] = metadata_summary(app_id, data)
             except ValueError:
                 continue
         return summaries
+
+    def get_metadata_summary(self, steam_app_id: int) -> Optional[Dict[str, Any]]:
+        data = self.get_metadata(steam_app_id, max_age=0)
+        return metadata_summary(int(steam_app_id), data) if data else None
 
     def update_deck_compat(self, steam_app_id: int, report: Dict[str, Any]) -> None:
         """Upgrade legacy reports without renewing the TTL for unrelated fields."""
@@ -451,6 +447,128 @@ class Storage:
                 (MAX_SEARCH_ROWS,),
             )
             conn.commit()
+
+    _SET_SYNC = """
+        INSERT INTO identity_mappings (heroic_key, skip_sync, allow_sync, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(heroic_key) DO UPDATE SET
+            skip_sync = excluded.skip_sync,
+            allow_sync = excluded.allow_sync,
+            updated_at = excluded.updated_at
+    """
+
+    def set_skip_sync(self, heroic_keys: List[str], skip: bool) -> Dict[str, Dict[str, Any]]:
+        """An explicit allow overrides the automatic exclusion of tools and soundtracks."""
+        now = int(time.time())
+        updated: Dict[str, Dict[str, Any]] = {}
+        with self._lock:
+            conn = self._connect()
+            with conn:
+                for key in heroic_keys:
+                    conn.execute(self._SET_SYNC, (key, skip, not skip, now))
+                for key in heroic_keys:
+                    row = conn.execute(
+                        "SELECT * FROM identity_mappings WHERE heroic_key = ?",
+                        (key,),
+                    ).fetchone()
+                    if row is not None:
+                        updated[key] = self._row_to_mapping(row)
+        return updated
+
+    def reset_review_matches(self) -> int:
+        """Reset unmatched and ambiguous rows so the background matcher checks them again.
+
+        Preserves auto, manual, manual_unmatched, skip_sync choices, and shortcut ownership.
+        """
+        now = int(time.time())
+        with self._lock:
+            conn = self._connect()
+            cursor = conn.execute(
+                """
+                UPDATE identity_mappings
+                SET steam_app_id = NULL,
+                    match_source = 'unresolved',
+                    confidence = 0.0,
+                    steam_title = NULL,
+                    candidates_json = '[]',
+                    updated_at = ?
+                WHERE match_source IN ('ambiguous', 'unmatched') AND skip_sync = 0
+                """,
+                (now,),
+            )
+            conn.commit()
+            return int(cursor.rowcount or 0)
+
+    _WRITE_MATCH = """
+        INSERT INTO identity_mappings
+            (heroic_key, steam_app_id, match_source, confidence, steam_title, candidates_json, updated_at)
+        VALUES (:key, :app, :source, :confidence, :title, '[]', :now)
+        ON CONFLICT(heroic_key) DO UPDATE SET
+            steam_app_id = excluded.steam_app_id,
+            match_source = excluded.match_source,
+            confidence = excluded.confidence,
+            steam_title = excluded.steam_title,
+            updated_at = excluded.updated_at
+    """
+
+    def restore_matches(self, games: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+        """Add saved match choices without overriding newer ones, in one transaction.
+
+        A saved manual choice replaces an automatic, ambiguous or unchecked
+        result, never another manual choice. A saved automatic match only fills
+        a game that hasn't been checked. Existing sync choices always win.
+        Shortcut IDs and ownership are left alone.
+        """
+        now = int(time.time())
+        result: Dict[str, Any] = {
+            "manual": 0, "noMatch": 0, "auto": 0, "syncSkips": 0, "syncAllows": 0,
+            "kept": 0, "unchanged": 0, "appIds": [],
+        }
+        counter = {"manual": "manual", "manual_unmatched": "noMatch", "auto": "auto"}
+        with self._lock:
+            conn = self._connect()
+            with conn:
+                for key, game in games.items():
+                    row = conn.execute(
+                        "SELECT match_source, steam_app_id, skip_sync, allow_sync FROM identity_mappings WHERE heroic_key = ?",
+                        (key,),
+                    ).fetchone()
+                    current = row["match_source"] if row else None
+                    kind = game.get("match")
+                    app_id = game.get("steamAppId") if kind in ("manual", "auto") else None
+                    restore = kept = False
+                    if kind in ("manual", "manual_unmatched"):
+                        if current not in ("manual", "manual_unmatched"):
+                            restore = True
+                        elif current != kind or row["steam_app_id"] != app_id:
+                            kept = True
+                    elif kind == "auto":
+                        restore = current in (None, "unresolved")
+                    if restore:
+                        conn.execute(self._WRITE_MATCH, {
+                            "key": key,
+                            "app": app_id,
+                            "source": kind,
+                            "confidence": 1.0 if kind == "manual" else float(game.get("confidence", 0.9)) if app_id else 0.0,
+                            "title": game.get("steamTitle") if app_id else None,
+                            "now": now,
+                        })
+                        result[counter[kind]] += 1
+                        if app_id:
+                            result["appIds"].append(app_id)
+                    skip = game.get("skipSync") is True
+                    if skip or game.get("allowSync") is True:
+                        if row and (row["skip_sync"] or row["allow_sync"]):
+                            kept = kept or bool(row["skip_sync"]) != skip
+                        else:
+                            conn.execute(self._SET_SYNC, (key, skip, not skip, now))
+                            result["syncSkips" if skip else "syncAllows"] += 1
+                            restore = True
+                    if kept:
+                        result["kept"] += 1
+                    elif not restore:
+                        result["unchanged"] += 1
+        return result
 
     def clear_caches(self) -> None:
         """Clear metadata and search caches while preserving all user identity mappings."""

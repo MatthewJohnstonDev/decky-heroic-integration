@@ -1,11 +1,14 @@
 import { performShortcutAction, syncShortcutArt } from "./shortcuts";
-import { DownloadRow, showInstaller } from "./InstallDialog";
+import { DownloadRow, PartialFiles, showInstaller } from "./InstallDialog";
 import { showUninstaller } from "./UninstallDialog";
+import { showUpdater } from "./UpdateDialog";
+import { useUpdating } from "./downloadState";
 import { api } from "./api";
 import { DialogButton, Focusable, Navigation, showModal } from "@decky/ui";
 import { useEffect, useRef, useState } from "react";
 import { getSession, sessionSignal, updateMappingInSession } from "./session";
 import { MatchModal } from "./MatchModal";
+import { skippedInBulkSync } from "./sync";
 import { heroicKeyOf, openHeroicLauncher, type Host } from "./steam";
 import { deckCompatColor, protonTierColor, storeAccent } from "./styles";
 import type { Game, IdentityMapping, SteamMetadata } from "./types";
@@ -44,6 +47,8 @@ export function GameDetailView({
   onLibraryRefresh: () => Promise<void>;
 }) {
   const key = heroicKeyOf(game);
+  const updating = useUpdating(key);
+  const skipped = skippedInBulkSync(game, mapping, !!shortcutId);
   const [metadata, setMetadata] = useState<SteamMetadata | null>(null);
   const [loadingMeta, setLoadingMeta] = useState(true);
   const [offline, setOffline] = useState(false);
@@ -153,21 +158,46 @@ export function GameDetailView({
     }
   }
 
+  async function toggleSkipSync() {
+    setBusy(true);
+    setStatusMessage("");
+    const nextSkip = !skipped;
+    try {
+      const res = await api.setSkipSync([key], nextSkip);
+      const updated = res.mappings[key];
+      if (updated) updateMappingInSession(updated, metadata, "sync");
+      setStatusMessage(
+        nextSkip
+          ? "Skipped from future bulk Steam syncs."
+          : "Allowed in bulk Steam syncs again.",
+      );
+    } catch {
+      setStatusMessage("Could not update sync exclusion.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function openMatchPicker() {
     showModal(
       <MatchModal
         game={game}
         initialMapping={mapping}
         onMatched={(nextMap, nextMeta) => {
-          loadRequestRef.current++;
-          setLoadingMeta(false);
-          setMetadata(nextMeta);
-          setOffline(false);
-          setMetaError(null);
+          // Skipping sync keeps the match, so keep its details too.
+          if (nextMeta !== undefined) {
+            loadRequestRef.current++;
+            setLoadingMeta(false);
+            setMetadata(nextMeta);
+            setOffline(false);
+            setMetaError(null);
+          }
           setStatusMessage(
-            nextMap.steamAppId
-              ? `Saved manual Steam match #${nextMap.steamAppId}.`
-              : "Cleared Steam match. Showing Heroic information only.",
+            nextMap.skipSync
+              ? "Skipped from future bulk Steam syncs."
+              : nextMap.steamAppId
+                ? `Saved manual Steam match #${nextMap.steamAppId}.`
+                : "Cleared Steam match. Showing Heroic information only.",
           );
         }}
       />,
@@ -214,6 +244,13 @@ export function GameDetailView({
           <DialogButton
             className="dhi-btn-secondary"
             disabled={busy}
+            onClick={() => void toggleSkipSync()}
+          >
+            {skipped ? "Allow in Steam Sync" : "Skip in Steam Sync"}
+          </DialogButton>
+          <DialogButton
+            className="dhi-btn-secondary"
+            disabled={busy}
             onClick={openMatchPicker}
           >
             Change Steam Match
@@ -223,6 +260,13 @@ export function GameDetailView({
 
       {statusMessage && (
         <div className="dhi-status-banner">{statusMessage}</div>
+      )}
+      {!game.installed && game.needsRepair && (
+        <div className="dhi-warning-banner">
+          {game.update === "plugin"
+            ? "Update incomplete. Retry the update or repair the game in Heroic."
+            : "The last install didn’t finish, and Heroic still lists it. Open Heroic to repair or uninstall the game, then select Re-check Local Cache."}
+        </div>
       )}
       {offline && (
         <div className="dhi-warning-banner">
@@ -267,6 +311,16 @@ export function GameDetailView({
               >
                 {game.installed ? "Installed" : "Not installed"}
               </span>
+              {game.installed && game.update && (
+                <span className="dhi-badge" style={{ color: "#ffd28a" }}>
+                  Update available
+                </span>
+              )}
+              {skipped && (
+                <span className="dhi-badge" style={{ color: "#a5bfd6" }}>
+                  Skipped from sync
+                </span>
+              )}
               {shortcutId && (
                 <span className="dhi-badge dhi-badge-shortcut">
                   Steam Shortcut #{shortcutId}
@@ -291,12 +345,20 @@ export function GameDetailView({
             </div>
 
             <DownloadRow gameKey={key} activeOnly />
+            {!game.installed && !game.needsRepair && (
+              <PartialFiles
+                gameKey={key}
+                onDeleted={() =>
+                  setStatusMessage("Partial files deleted. Install starts over.")
+                }
+              />
+            )}
             <Focusable flow-children="row" className="dhi-detail-actions">
               {game.installed ? (
                 <>
                   <DialogButton
                     className="dhi-btn-primary"
-                    disabled={busy}
+                    disabled={busy || updating}
                     onClick={() => void handleSteamAction("play")}
                   >
                     {shortcutId ? "Play through Heroic" : "Add Shortcut & Play"}
@@ -327,6 +389,23 @@ export function GameDetailView({
                       </DialogButton>
                     </>
                   )}
+                  {game.update === "plugin" ? (
+                    <DialogButton
+                      className="dhi-btn-secondary"
+                      disabled={busy}
+                      onClick={() => showUpdater({ host, game })}
+                    >
+                      Update
+                    </DialogButton>
+                  ) : game.update === "heroic" ? (
+                    <DialogButton
+                      className="dhi-btn-secondary"
+                      disabled={busy}
+                      onClick={() => void handleOpenHeroic()}
+                    >
+                      Update in Heroic
+                    </DialogButton>
+                  ) : null}
                   <DialogButton
                     className="dhi-btn-secondary"
                     disabled={busy}
@@ -340,10 +419,23 @@ export function GameDetailView({
                   <DialogButton
                     className="dhi-btn-primary"
                     disabled={busy}
-                    onClick={() => showInstaller({ host, game })}
+                    onClick={() =>
+                      game.needsRepair
+                        ? void handleOpenHeroic()
+                        : showInstaller({ host, game })
+                    }
                   >
-                    Install
+                    {game.needsRepair ? "Open Heroic to Repair" : "Install"}
                   </DialogButton>
+                  {game.needsRepair && game.update === "plugin" && (
+                    <DialogButton
+                      className="dhi-btn-secondary"
+                      disabled={busy || updating}
+                      onClick={() => showUpdater({ host, game })}
+                    >
+                      Retry update
+                    </DialogButton>
+                  )}
                   {shortcutId &&
                     getSession().settings.injectIntoNativeLibrary && (
                       <DialogButton
@@ -356,13 +448,15 @@ export function GameDetailView({
                         Open Steam game page
                       </DialogButton>
                     )}
-                  <DialogButton
-                    className="dhi-btn-secondary"
-                    disabled={busy}
-                    onClick={() => void handleOpenHeroic()}
-                  >
-                    Open Heroic to Install
-                  </DialogButton>
+                  {!game.needsRepair && (
+                    <DialogButton
+                      className="dhi-btn-secondary"
+                      disabled={busy}
+                      onClick={() => void handleOpenHeroic()}
+                    >
+                      Open Heroic to Install
+                    </DialogButton>
+                  )}
                   <DialogButton
                     className="dhi-btn-secondary"
                     disabled={busy}
@@ -524,8 +618,21 @@ export function GameDetailView({
               </p>
             ) : null}
             {mapping?.matchSource === "ambiguous"
-              ? "Multiple Steam titles looked similar, so automatic matching stayed safe. Use Change Steam Match to choose the right one."
+              ? "Several Steam titles look similar, so none was picked automatically. Choose the right one."
               : "No Steam catalogue metadata linked for this title. You can still launch it normally or link a Steam counterpart with Change Steam Match."}
+            {(mapping?.matchSource === "ambiguous" ||
+              mapping?.matchSource === "unmatched") && (
+              <Focusable flow-children="row" style={{ marginTop: 10 }}>
+                <DialogButton
+                  className="dhi-btn-primary"
+                  style={{ width: "auto" }}
+                  disabled={busy}
+                  onClick={openMatchPicker}
+                >
+                  Choose Steam Match
+                </DialogButton>
+              </Focusable>
+            )}
           </div>
         )}
       </div>

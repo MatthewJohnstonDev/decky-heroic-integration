@@ -26,7 +26,8 @@ ROMAN_MAP = {
 EXTRA_RE = re.compile(
     r"\b(dlc|demo|playtest|soundtrack|ost|artbook|art book|beta|dedicated server|"
     r"season pass|expansion|sound track|digital extras|bonus content|starter pack|"
-    r"upgrade pack|character pack|skin pack|map pack|benchmark|sdk|mod tools)\b",
+    r"upgrade pack|character pack|skin pack|map pack|benchmark|sdk|mod tools|"
+    r"upgrade|in[- ]game editor|pre[- ]game editor|resource archiver|modkit|devkit)\b",
     re.I,
 )
 
@@ -48,10 +49,13 @@ SOFT_EDITION_RE = re.compile(
     r"director'?s cut|gold edition|deluxe edition|anniversary edition|"
     r"special edition|standard edition|royal edition|imperial edition|"
     r"legendary edition|extended edition|collector'?s edition|digital deluxe|"
+    r"celebration edition|20 year celebration|"
     r"edition"
     r")\b",
     re.I,
 )
+STRICT_SEARCH_STRIP_RE = re.compile(r"\b(remastered|remaster|classic|hd)\b", re.I)
+SEARCH_SEPARATOR_RE = re.compile(r"\s*[:–—]\s*|\s+-\s+")
 
 TRADEMARK_RE = re.compile(r"[®™©]")
 PUNCT_RE = re.compile(r"[^a-z0-9\s]")
@@ -89,9 +93,49 @@ def base_title(title: str) -> str:
 def search_query_for_title(title: str) -> str:
     """Produce a clean query string for Steam Store search."""
     cleaned = TRADEMARK_RE.sub("", title or "").strip()
-    # Strip trailing parenthetical store notes like "(GOG)" or "(2020)" only if noisy
-    cleaned = re.sub(r"\s*\((?:gog|epic|amazon|pc|classic)\)\s*$", "", cleaned, flags=re.I)
+    # Strip trailing parenthetical store/branch notes like "(GOG)" or "(Test branch)".
+    cleaned = re.sub(r"\s*\((?:gog|epic|amazon|pc|classic|test branch)\)\s*$", "", cleaned, flags=re.I)
+    # Steam storesearch treats standalone dashes/colons inconsistently (e.g. "Alba - X" returns 0).
+    cleaned = SEARCH_SEPARATOR_RE.sub(" ", cleaned)
+    cleaned = cleaned.replace("’", "'")
     return WS_RE.sub(" ", cleaned).strip()
+
+
+def parse_steam_app_id(query: str) -> Optional[int]:
+    """Extract a Steam AppID from a bare number, '#12345', or Steam store URL."""
+    cleaned = (query or "").strip()
+    match = re.fullmatch(r"#?(\d{1,10})", cleaned)
+    if not match:
+        match = re.search(r"store\.steampowered\.com/app/(\d{1,10})(?:[/?#]|$)", cleaned, re.I)
+    if not match:
+        return None
+    app_id = int(match.group(1))
+    return app_id if app_id > 0 else None
+
+
+def search_queries_for_title(title: str) -> List[str]:
+    """Ordered search queries: cleaned full title, edition-stripped, variant-stripped, number-stripped.
+
+    Fallbacks affect only the Steam search term; candidate scoring always uses the original title.
+    """
+    primary = search_query_for_title(title)
+    if not primary:
+        return []
+    queries = [primary]
+    seen = {primary.casefold()}
+
+    def add(candidate: str) -> None:
+        cleaned = re.sub(r"\s+\b(?:the|of|a)\b\s*$", "", WS_RE.sub(" ", candidate).strip(), flags=re.I).strip()
+        if cleaned and cleaned.casefold() not in seen:
+            queries.append(cleaned)
+            seen.add(cleaned.casefold())
+
+    for pattern in (SOFT_EDITION_RE, STRICT_SEARCH_STRIP_RE):
+        add(pattern.sub(" ", queries[-1]))
+    # Some classics list a franchise number on Heroic/GOG but omit it on Steam (e.g. "Thief 3 Deadly Shadows").
+    without_mid_num = re.sub(r"^(\S+(?:\s+\S+)?)\s+(?:\d{1,2}|ii|iii|iv|v|vi|vii|viii|ix|x)\s+(\S.*)$", r"\1 \2", queries[-1], flags=re.I)
+    add(without_mid_num)
+    return queries
 
 
 def _strict_variants(title: str) -> Set[str]:
@@ -242,6 +286,7 @@ def evaluate_matches(
     raw_candidates: List[Dict[str, Any]],
     source_developer: Optional[str] = None,
     source_year: Optional[int] = None,
+    limit: int = 6,
 ) -> Dict[str, Any]:
     """Rank candidates and decide auto-accept vs ambiguous vs unmatched."""
     seen: Set[int] = set()
@@ -254,7 +299,7 @@ def evaluate_matches(
         scored.append(score_candidate(source_title, raw, source_developer, source_year))
 
     scored.sort(key=lambda c: (-c["score"], c["blocked"], c["steamAppId"]))
-    top_candidates = scored[:6]
+    top_candidates = scored[: max(1, limit)]
 
     if not top_candidates:
         return {
@@ -268,11 +313,20 @@ def evaluate_matches(
     best = top_candidates[0]
     runner_up_score = top_candidates[1]["score"] if len(top_candidates) > 1 else 0.0
     margin = best["score"] - runner_up_score
+    other_exact = any(
+        "Exact normalized title match" in cand["reasons"] and not cand["blocked"]
+        for cand in top_candidates[1:]
+    )
+    unique_exact = (
+        "Exact normalized title match" in best["reasons"]
+        and not other_exact
+        and (len(top_candidates) == 1 or margin >= 0.03)
+    )
 
     if (
         not best["blocked"]
         and best["score"] >= AUTO_ACCEPT_MIN_SCORE
-        and (len(top_candidates) == 1 or margin >= AUTO_ACCEPT_MIN_MARGIN)
+        and (len(top_candidates) == 1 or margin >= AUTO_ACCEPT_MIN_MARGIN or unique_exact)
     ):
         return {
             "status": "auto",

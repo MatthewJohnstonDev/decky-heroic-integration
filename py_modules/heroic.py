@@ -259,10 +259,35 @@ def failed_registration(cache: Path, key: str) -> str | None:
         return UNREADABLE_REGISTRATION
 
 
+def _updated_registration(entry: dict, previous: dict, latest: str | None = None) -> bool:
+    """Recognize a completed external update, including after a backend crash."""
+    version = entry.get("version")
+    if (not isinstance(version, str) or not version or version == previous["update"]
+            or entry.get("needs_verification") or entry.get("is_dlc")
+            or (entry.get("platform") or "Windows") != "Windows"):
+        return False
+    try:
+        folder = Path(entry["install_path"])
+        if not folder.is_absolute() or folder.resolve() != folder:
+            return False
+        info = folder.lstat()
+        original = (entry["install_path"] == previous.get("path")
+                    and [info.st_dev, info.st_ino] == previous.get("directory"))
+        # An external reinstall may have replaced the directory entirely.
+        # Require the current Windows build before trusting a replacement.
+        return (original or version == latest) and stat.S_ISDIR(info.st_mode) and any(folder.iterdir())
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+        return False
+
+
 def _read_installed_manifests(
-    cache_root: Path, *, include_empty: bool = False, blocked: dict | None = None
+    cache_root: Path, *, include_empty: bool = False, blocked: dict | None = None,
+    repair: set | None = None,
 ) -> Dict[str, Dict[str, Tuple[Optional[str], Optional[int]]]]:
-    """Read Heroic's live per-runner installed.json manifests if present beside store_cache."""
+    """Read Heroic's live per-runner installed.json manifests if present beside store_cache.
+
+    Keys hidden because of a failed install, not a running one, are added to `repair`.
+    """
     config_root = cache_root.parent
     result: Dict[str, Dict[str, Tuple[Optional[str], Optional[int]]]] = {}
 
@@ -270,12 +295,23 @@ def _read_installed_manifests(
         if not blocked or key not in blocked:
             return False
         failure = blocked[key]
-        if failure == UNREADABLE_REGISTRATION:
+        if failure == INSTALL_IN_PROGRESS:
+            return True
+        if isinstance(failure, dict) and "update" in failure:
+            # An interrupted patch can leave a mixture of versions even when
+            # Legendary hasn't changed the registration or set needs_verification.
+            # Unrelated edits to the registration don't establish a repair.
+            hidden = not _updated_registration(entry, failure)
+        elif failure == UNREADABLE_REGISTRATION:
             # Keep stale store_cache data suppressed, but allow a readable
             # live registration with a path after Heroic repairs its manifest.
             path = entry.get("path" if key.startswith("nile:") else "install_path")
-            return not isinstance(path, str) or not path.strip()
-        return failure == INSTALL_IN_PROGRESS or failure == _fingerprint(entry)
+            hidden = not isinstance(path, str) or not path.strip()
+        else:
+            hidden = failure == _fingerprint(entry)
+        if hidden and repair is not None:
+            repair.add(key)
+        return hidden
 
     for runner, rel_path in INSTALLED_MANIFESTS.items():
         fp = config_root / rel_path
@@ -289,6 +325,12 @@ def _read_installed_manifests(
             for app_name, entry in data.items():
                 if isinstance(app_name, str) and APP_KEY_RE.fullmatch(app_name) and isinstance(entry, dict):
                     if entry.get("is_dlc") or incomplete(f"legendary:{app_name}", entry):
+                        continue
+                    # Raw registration checks still protect this folder from
+                    # reinstall and cleanup while Legendary requires repair.
+                    if not include_empty and entry.get("needs_verification"):
+                        if repair is not None:
+                            repair.add(f"legendary:{app_name}")
                         continue
                     if not include_empty and _empty_target(entry.get("install_path"), f"Epic-{app_name}"):
                         continue
@@ -326,13 +368,15 @@ def _read_installed_manifests(
 def installation_state(cache_root: Path, *, include_empty: bool = False, blocked: dict | None = None) -> Dict[str, Any]:
     """Read only installed identities, sizes and pending installs. Never expose queue parameters."""
     cache_root = _cache_path(cache_root)
-    manifests = _read_installed_manifests(cache_root, include_empty=include_empty, blocked=blocked)
+    repair: set = set()
+    manifests = _read_installed_manifests(cache_root, include_empty=include_empty, blocked=blocked, repair=repair)
     installed = {
         f"{runner}:{app_id}": {"installSize": size, "installSizeBytes": size_bytes}
         for runner, entries in manifests.items()
         for app_id, (size, size_bytes) in entries.items()
     }
-    return {"runners": list(manifests), "installed": installed, "queued": _queued_installs(cache_root)}
+    return {"runners": list(manifests), "installed": installed, "queued": _queued_installs(cache_root),
+            "repair": sorted(repair)}
 
 
 def _queued_installs(cache_root: Path) -> List[str]:
@@ -358,7 +402,8 @@ def _queued_installs(cache_root: Path) -> List[str]:
 def snapshot(directory: Path, *, blocked: dict | None = None) -> Dict[str, Any]:
     """Read Heroic store_cache snapshots and live installed manifests from a directory."""
     root = _cache_path(Path(directory))
-    live_installed = _read_installed_manifests(root, blocked=blocked)
+    repair: set = set()
+    live_installed = _read_installed_manifests(root, blocked=blocked, repair=repair)
     queued = set(_queued_installs(root))
     games: Dict[Tuple[str, str], Dict[str, Any]] = {}
     warnings: List[str] = []
@@ -415,6 +460,8 @@ def snapshot(directory: Path, *, blocked: dict | None = None) -> Dict[str, Any]:
                 "id": key,
                 "title": title.strip(),
                 "installed": is_installed,
+                # Heroic lists a failed install, so only Heroic can repair or remove it.
+                "needsRepair": not is_installed and f"{runner}:{key}" in repair,
                 "externalInstaller": bool(row.get("thirdPartyManagedApp") or row.get("isEAManaged")
                                           or row.get("isUbisoftManaged")),
                 "modified": modified,

@@ -49,8 +49,14 @@ const plan = {
     {id: "full", name: "Full", path: "/run/media/deck/Full", free: 1024},
   ],
 };
-let download, planError;
-const starts = [], uninstalls = [];
+let download, planError, partial, partialError;
+let updateChecks, updateCheckOffline, checkedUpdates;
+const partialDeletes = [];
+const starts = [], uninstalls = [], prepares = [], updates = [], updateStarts = [], queuedAdds = [];
+let downloadQueue = {queue: [], skipped: []};
+const matchBackupDir = "/home/deck/Documents/Heroic Match Backups";
+let matchBackups = [];
+const matchRestores = [];
 const installManager = {
   InstallApp() { throw Error("Should not reach Steam install wizard"); },
   ResetInstallState() {},
@@ -102,6 +108,8 @@ const metadataByAppId = {
 };
 
 let libraryGate, matchGate;
+let matchJob = {id: "", status: "idle"}, matchChanges = [], matchRuns = 0;
+const matchCalls = [];
 let libraryCalls = 0;
 let settings = {
   autoMatchOnView: true,
@@ -109,7 +117,6 @@ let settings = {
   injectIntoNativeLibrary: true,
   cardsPerRow: 4,
   defaultTab: "all",
-  showHeroicArtFallback: true,
 };
 
 globalThis.window = {
@@ -195,7 +202,12 @@ globalThis.window = {
           case "search_steam_candidates":
             return {
               candidates: [
-                { steamAppId: 222222, title: "Café Racer Remastered", score: 0.91 },
+                {
+                  steamAppId: 222222,
+                  title: "Café Racer Remastered",
+                  capsuleImage: "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/222222/capsule_231x87.jpg",
+                  score: 0.91,
+                },
               ],
               offline: false,
             };
@@ -215,6 +227,28 @@ globalThis.window = {
               offline: false,
             };
           }
+          case "set_skip_sync": {
+            const [keys, skip] = args;
+            const out = {};
+            for (const k of keys) {
+              mappings[k] = {
+                ...(mappings[k] || {
+                  heroicKey: k,
+                  steamAppId: null,
+                  matchSource: "unresolved",
+                  confidence: 0,
+                  steamTitle: null,
+                  shortcutId: null,
+                  candidates: [],
+                  updatedAt: 1,
+                }),
+                skipSync: Boolean(skip),
+                allowSync: !skip,
+              };
+              out[k] = structuredClone(mappings[k]);
+            }
+            return { mappings: out };
+          }
           case "get_artwork_data":
             return { grid: null, hero: null, logo: null };
           case "match_game": {
@@ -225,21 +259,55 @@ globalThis.window = {
             const meta = m?.steamAppId ? metadataByAppId[m.steamAppId] || null : null;
             return { mapping: m, candidates: m?.candidates || [], metadata: meta, offline: false, error: null };
           }
-          case "match_batch": {
-            const [keys] = args;
-            const outMappings = {};
-            const outSummaries = {};
-            for (const k of keys || []) {
-              if (mappings[k]) {
-                outMappings[k] = structuredClone(mappings[k]);
-                const aid = mappings[k].steamAppId;
-                if (aid && metadataByAppId[aid]) outSummaries[String(aid)] = structuredClone(metadataByAppId[aid]);
-              }
+          case "start_library_match":
+            matchCalls.push("start");
+            if (matchJob.status !== "running") {
+              matchJob = {id: `job-${++matchRuns}`, status: "running", phase: "match", done: 0, total: 2,
+                matched: 0, review: 0, details: 0, failed: 0, waiting: 0, message: ""};
+              matchChanges = [];
             }
-            return { matched: Object.keys(outMappings).length, ambiguous: 0, failed: 0, mappings: outMappings, metadataSummaries: outSummaries };
+            return structuredClone(matchJob);
+          case "rematch_review":
+            matchCalls.push("rematch");
+            matchJob = {id: `job-${++matchRuns}`, status: "running", phase: "match", done: 0, total: 3,
+              matched: 0, review: 0, details: 0, failed: 0, waiting: 0, message: ""};
+            matchChanges = [];
+            return {count: 3, job: structuredClone(matchJob)};
+          case "library_match_status": {
+            const [id, cursor] = args;
+            const keys = matchChanges.slice(id === matchJob.id ? cursor : 0);
+            const outSummaries = {};
+            for (const k of keys) {
+              const aid = mappings[k]?.steamAppId;
+              if (aid && metadataByAppId[aid]) outSummaries[String(aid)] = structuredClone(metadataByAppId[aid]);
+            }
+            return {...structuredClone(matchJob), cursor: matchChanges.length,
+              mappings: Object.fromEntries(keys.map((k) => [k, structuredClone(mappings[k])])),
+              metadataSummaries: outSummaries};
           }
+          case "cancel_library_match":
+            matchCalls.push("cancel");
+            return structuredClone(matchJob);
           case "installation_state": return structuredClone(installState);
-          case "prepare_install": return planError ? {error: planError} : structuredClone(plan);
+          case "prepare_install":
+            prepares.push(args);
+            return planError ? {error: planError} : structuredClone(plan);
+          case "save_match_backup": {
+            const name = `matches-20261219-08000${matchBackups.length}.json`;
+            const saved = {name, path: `${matchBackupDir}/${name}`, createdAt: "2026-12-19T08:00:00Z",
+              automatic: false, games: 1, manual: 0, noMatch: 0, auto: 1, syncSkips: 0, syncAllows: 0};
+            matchBackups.unshift(saved);
+            return {skipped: false, ...saved};
+          }
+          case "list_match_backups":
+            return {directory: matchBackupDir, backups: structuredClone(matchBackups)};
+          case "restore_match_backup":
+            matchRestores.push(args[0]);
+            mappings["gog:123"] = {heroicKey: "gog:123", steamAppId: 222222, matchSource: "manual", confidence: 1,
+              steamTitle: "Café Racer Remastered", shortcutId: null, skipSync: true, candidates: [], updatedAt: 3};
+            return {manual: 1, noMatch: 0, auto: 0, syncSkips: 1, syncAllows: 0, kept: 1, unchanged: 0, needDetails: 1};
+          case "diagnostics":
+            return {plugin: "0.1.0-test", decky: "4.0.0", steam: "1797451042", heroic: "v2.22.4"};
           case "start_install":
             starts.push(args);
             download = { id: args[1], title: "Café Racer", key: args[0], percent: 0, speed: 0,
@@ -252,7 +320,48 @@ globalThis.window = {
             download = { id: args[1], title: "Café Racer", key: args[0], action: "uninstall", percent: 0,
               speed: 0, status: "running", download: 0, path: "/test", message: "" };
             return {job: structuredClone(download)};
+          case "check_updates":
+            updateChecks++;
+            if (updateCheckOffline) throw Error("Offline");
+            return {updates: checkedUpdates ?? Object.fromEntries(
+              games.filter(g => g.update).map(g => [g.key, g.update]),
+            )};
+          case "prepare_update":
+            updates.push(args);
+            return planError ? {error: planError}
+              : {token: "upd-1", path: "/run/media/deck/SD/Games/Heroic/Epic-1", installed: "1.0", latest: "1.1"};
+          case "start_update":
+            updateStarts.push(args);
+            download = { id: args[1], title: "Game 1", key: args[0], action: "update", percent: 0,
+              speed: 0, status: "running", download: 0, path: "/run/media/deck/SD/Games/Heroic/Epic-1", message: "" };
+            return {job: structuredClone(download)};
           case "download_status": return structuredClone(download);
+          case "download_queue": return structuredClone({job: download, ...downloadQueue});
+          case "list_drives":
+            return structuredClone(partial?.key === args[0]
+              ? plan.drives.filter(d => partial.path === `${d.path}/${plan.folder}`)
+              : plan.drives);
+          case "queue_install": {
+            queuedAdds.push(args);
+            const item = {id: "q-" + queuedAdds.length, key: args[0], title: "Café Racer",
+              drive: args[1], driveName: "Internal storage", language: args[2]};
+            downloadQueue.queue.push(item);
+            return {item, ...structuredClone(downloadQueue)};
+          }
+          case "remove_queued":
+            downloadQueue.queue = downloadQueue.queue.filter((x) => x.id !== args[0]);
+            return structuredClone(downloadQueue);
+          case "clear_skipped_queue":
+            downloadQueue.skipped = [];
+            return structuredClone(downloadQueue);
+          case "partial_download":
+            return partial?.key === args[0] ? {path: partial.path, bytes: partial.bytes} : null;
+          case "delete_partial_download":
+            partialDeletes.push(args[0]);
+            if (partialError) return {error: partialError};
+            partial = null;
+            if (download?.key === args[0] && !["running", "cancelling"].includes(download.status)) download = null;
+            return {ok: true};
           case "dismiss_download":
             if (args[0] !== download?.id || ["running", "cancelling"].includes(download.status)) return false;
             download = null;
@@ -446,9 +555,22 @@ const initialMappings = structuredClone(mappings);
 const initialSettings = structuredClone(settings);
 const freshMatches = new Map();
 test.beforeEach(() => {
+  updateChecks = 0;
+  updateCheckOffline = false;
+  checkedUpdates = undefined;
   freshMatches.clear();
-  starts.length = uninstalls.length = modals.length = notices.length = 0;
-  planError = download = null;
+  starts.length = uninstalls.length = prepares.length = modals.length = notices.length = 0;
+  delete installState.repair;
+  delete installState.updates;
+  matchJob = {id: "", status: "idle"};
+  downloadQueue = {queue: [], skipped: []};
+  queuedAdds.length = 0;
+  matchChanges = [];
+  matchCalls.length = 0;
+  planError = download = partial = partialError = null;
+  matchBackups = [];
+  matchRestores.length = 0;
+  partialDeletes.length = 0;
   installState.runners = ["gog"];
   installState.queued = [];
   installState.installed = {};
@@ -601,9 +723,317 @@ test("full-screen Heroic Library route renders tabs, details provenance, and man
   assert.equal(modals.length, 1);
   const modalUi = await mountElement(t, modals[0]);
   await modalUi.click("Search");
+  assert.ok(
+    modalUi.root.findAllByType("img").some((img) =>
+      img.props.src === "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/222222/capsule_231x87.jpg",
+    ),
+  );
   await modalUi.click("Café Racer Remastered");
   assert.equal(mappings["nile:123"].matchSource, "manual");
   assert.equal(mappings["nile:123"].steamAppId, 222222);
+});
+
+test("skipping sync from the match picker keeps the matched game's Steam details", async (t) => {
+  const def = plugin();
+  t.after(() => def.onDismount?.());
+  const ui = await mountElement(t, React.createElement(routes.get("/heroic-library")));
+  await ui.click("All (1002)");
+  await ui.search("cafe");
+  await ui.click("Amazon");
+  const card = ui.root.find((n) => n.props.className === "dhi-card");
+  await act(async () => card.props.onClick());
+  assert.match(ui.content(), /ProtonDB: Platinum/);
+  modals.length = 0;
+  await ui.click("Change Steam Match");
+  const modalUi = await mountElement(t, modals[0]);
+  await modalUi.click("Not a game (Skip sync)");
+  assert.equal(mappings["nile:123"].skipSync, true);
+  assert.match(ui.content(), /Skipped from future bulk Steam syncs/);
+  assert.match(ui.content(), /ProtonDB: Platinum/);
+  assert.match(ui.content(), /Steam Catalogue Metadata/);
+});
+
+const settle = () => act(async () => { await new Promise((resolve) => setImmediate(resolve)); });
+
+test("one settings screen opens from Quick Access and the library page, saves toggles and shows hook health", async (t) => {
+  const def = plugin();
+  t.after(() => def.onDismount());
+  const panel = await mountElement(t, def.content);
+  assert.equal(panel.root.findAllByProps({label: "Inject into Steam All Games & Installed"}).length, 0);
+  await panel.click("Settings & Diagnostics");
+  assert.equal(modals.length, 1);
+  const dialog = await mountElement(t, modals[0]);
+  await settle();
+  assert.match(dialog.content(), /Plugin 0\.1\.0-test · Decky 4\.0\.0 · Steam build 1797451042 · Heroic v2\.22\.4/);
+  assert.match(dialog.content(), /Heroic Library page: Working/);
+  assert.match(dialog.content(), /Steam Install button: Working/);
+  assert.match(dialog.content(), /Epic ready · GOG ready · Amazon ready/);
+  const platform = () => dialog.root.findByProps({label: "Set Platform Metadata to Steam"});
+  assert.equal(platform().props.disabled, false);
+  await act(async () => dialog.root.findByProps({label: "Inject into Steam All Games & Installed"}).props.onChange(false));
+  assert.equal(settings.injectIntoNativeLibrary, false);
+  assert.match(dialog.content(), /no longer appear/);
+  assert.equal(platform().props.disabled, true);
+  await dialog.choose("Heroic Library cards per row", 6);
+  assert.equal(settings.cardsPerRow, 6);
+
+  const page = await mountElement(t, React.createElement(routes.get("/heroic-library")));
+  modals.length = 0;
+  await page.click("Settings");
+  assert.equal(modals.length, 1);
+  def.onDismount();
+  const after = await mountElement(t, modals[0]);
+  assert.match(after.content(), /Not loaded yet/);
+});
+
+test("settings back up Steam matches and restore them, stepping back with B", async (t) => {
+  const def = plugin();
+  t.after(() => def.onDismount());
+  const panel = await mountElement(t, def.content);
+  await panel.click("Settings & Diagnostics");
+  let closed = 0;
+  const dialog = await mountElement(t, React.cloneElement(modals[0], {closeModal: () => closed++}));
+  await settle();
+  assert.match(dialog.content(), /Steam matches1 automatic match\./);
+  assert.match(dialog.content(), /No backups yet\. Changes are backed up automatically to \/home\/deck\/Documents\/Heroic Match Backups\. Shortcuts aren’t included\./);
+  await dialog.click("Back Up Matches");
+  assert.match(dialog.content(), /Saved 1 automatic match to \/home\/deck\/Documents\/Heroic Match Backups\/matches-20261219-080000\.json/);
+  assert.match(dialog.content(), /Newest backup: .+\./);
+
+  await dialog.click("Restore Matches…");
+  assert.match(dialog.content(), /Restore Steam Matches/);
+  assert.match(dialog.content(), /Choose a backup\./);
+  const backupButton = () => dialog.labels().find((label) => label.endsWith("1 automatic match."));
+  assert.ok(backupButton(), dialog.labels().join(" | "));
+  await dialog.click(backupButton());
+  assert.match(dialog.content(), /Restore Steam matches from .+\?1 automatic match\. Adds saved manual matches/);
+  // B goes back one step at a time: confirmation, list, then settings.
+  // Like Steam's dialog, close unless the cancel handler returns true.
+  const pressB = () => act(async () => {
+    const root = dialog.root.find((n) => typeof n.props.onCancel === "function");
+    root.props.onCancel() || root.props.closeModal();
+  });
+  await pressB();
+  assert.match(dialog.content(), /Choose a backup\./);
+  await pressB();
+  assert.match(dialog.content(), /Heroic Integration Settings/);
+  assert.equal(closed, 0);
+  assert.deepEqual(matchRestores, []);
+
+  await dialog.click("Restore Matches…");
+  await dialog.click(backupButton());
+  await dialog.click("Restore");
+  await settle();
+  assert.deepEqual(matchRestores, [`${matchBackupDir}/matches-20261219-080000.json`]);
+  assert.match(dialog.content(), /Restored 1 manual match and 1 sync skip\. Kept 1 choice you changed since\. Steam details for 1 game load when you open it, or run Match Library\./);
+  // The library session reloads, so the restored match and skip show at once.
+  assert.match(dialog.content(), /1 manual match, 1 sync skip and 1 automatic match\./);
+  assert.match(dialog.content(), /Heroic Integration Settings/);
+  await pressB();
+  assert.ok(closed > 0);
+});
+
+test("missing Steam interfaces show as limited or unavailable in settings", async (t) => {
+  t.mock.method(DFL, "findModuleExport", () => undefined);
+  const def = plugin();
+  t.after(() => def.onDismount());
+  const panel = await mountElement(t, def.content);
+  await panel.click("Settings & Diagnostics");
+  const dialog = await mountElement(t, modals[0]);
+  assert.match(dialog.content(), /Steam Install button: Unavailable · Steam's Install button can't open the Heroic installer/);
+  assert.match(dialog.content(), /Game descriptions: Unavailable/);
+  assert.match(dialog.content(), /Game Info store link: Unavailable/);
+});
+
+test("the Heroic Library reopens on the last tab used", async (t) => {
+  const def = plugin();
+  t.after(() => def.onDismount());
+  const Route = routes.get("/heroic-library");
+  const ui = await mountElement(t, React.createElement(Route));
+  await ui.click("Not Installed");
+  await settle();
+  assert.equal(settings.defaultTab, "uninstalled");
+  const again = await mountElement(t, React.createElement(Route));
+  assert.match(again.content(), /Showing 1 of 1 games/);
+  await again.click("Reset");
+  await settle();
+  assert.equal(settings.defaultTab, "all");
+});
+
+test("a failed install that Heroic still lists offers a repair in Heroic, not Install", async (t) => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  addInstallShortcut("gog");
+  const def = plugin();
+  t.after(() => def.onDismount());
+  const panel = await mountElement(t, def.content);
+  await panel.search("cafe");
+  await panel.choose("Store", "GOG");
+  await panel.click("Café Racer");
+  await panel.click("Install");
+  const dialog = await mountElement(t, modals[0]);
+  await dialog.click("Install");
+  installState.repair = ["gog:123"];
+  Object.assign(download, {status: "failed", message: "Installation incomplete. Check or repair the registered game in Heroic."});
+  await act(async () => t.mock.timers.tick(1000));
+  await settle();
+  assert.match(panel.content(), /Install incomplete/);
+  assert.ok(!panel.labels().includes("Install"));
+  await panel.click("Open Heroic to repair");
+  assert.match(panel.content(), /Add Heroic Games Launcher as a non-Steam app/);
+
+  const page = await mountElement(t, React.createElement(routes.get("/heroic-library")));
+  await page.search("racer elan gog");
+  const card = page.root.find((n) => n.props.className === "dhi-card");
+  await act(async () => card.props.onClick());
+  assert.match(page.content(), /The last install didn’t finish/);
+  assert.ok(page.labels().includes("Open Heroic to Repair"));
+  assert.ok(!page.labels().includes("Install"));
+  assert.ok(!page.labels().includes("Open Heroic to Install"));
+
+  // Heroic repaired it: the next state check clears the warning.
+  installState.repair = [];
+  installState.installed["gog:123"] = {installSizeBytes: plan.disk};
+  await act(async () => t.mock.timers.tick(30000));
+  await settle();
+  assert.doesNotMatch(page.content(), /The last install didn’t finish/);
+  assert.ok(page.labels().includes("Play through Heroic"));
+});
+
+test("installing a repair-pending game never prepares a download", async (t) => {
+  const gog = games.find((g) => g.key === "gog:123");
+  gog.needsRepair = true;
+  t.after(() => delete gog.needsRepair);
+  const app = addInstallShortcut("gog");
+  const def = plugin();
+  t.after(() => def.onDismount());
+  await mountElement(t, def.content);
+  await act(async () => installManager.InstallApp(app.appid));
+  const dialog = await mountElement(t, modals[0]);
+  assert.match(dialog.content(), /Heroic still lists it/);
+  assert.deepEqual(dialog.labels(), ["Open Heroic to repair", "Cancel"]);
+  await dialog.click("Open Heroic to repair");
+  assert.deepEqual(prepares, []);
+  assert.deepEqual(runs, []);
+});
+
+test("GOG language choice plans the download again and the DLC notice explains the base-game install", async (t) => {
+  plan.languages = ["en-US", "de-DE"];
+  plan.dlcs = 2;
+  t.after(() => {
+    delete plan.languages;
+    delete plan.dlcs;
+  });
+  const def = plugin();
+  t.after(() => def.onDismount());
+  const panel = await mountElement(t, def.content);
+  await panel.search("cafe");
+  await panel.choose("Store", "GOG");
+  await panel.click("Café Racer");
+  await panel.click("Install");
+  const dialog = await mountElement(t, modals[0]);
+  assert.match(dialog.content(), /You own 2 DLC for this game/);
+  const options = dialog.root.findByProps({label: "Language"}).props.rgOptions;
+  assert.deepEqual(options.map((o) => o.data), ["en-US", "de-DE"]);
+  assert.deepEqual(prepares, [["gog:123", null]]);
+  await dialog.choose("Install to", "card");
+  await dialog.choose("Language", "de-DE");
+  await settle();
+  assert.deepEqual(prepares.at(-1), ["gog:123", "de-DE"]);
+  await dialog.click("Install");
+  assert.deepEqual(starts, [["gog:123", "plan-1", "card"]]);
+});
+
+test("Match Library runs in the background, merges results and filters games that need review", async (t) => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  const def = plugin();
+  t.after(() => def.onDismount());
+  const page = await mountElement(t, React.createElement(routes.get("/heroic-library")));
+  assert.doesNotMatch(page.content(), /Matching with Steam/);
+  await page.click("Match Library");
+  assert.deepEqual(matchCalls, ["start"]);
+  assert.match(page.content(), /Matching with Steam: 0\/2 · 0 matched · 0 need review/);
+  assert.ok(page.labels().includes("Stop Matching"));
+
+  mappings["gog:123"] = {heroicKey: "gog:123", steamAppId: null, matchSource: "ambiguous", confidence: 0.9,
+    steamTitle: null, shortcutId: null, candidates: [{steamAppId: 222222, title: "Café Racer Remastered", score: 0.9}],
+    updatedAt: 3};
+  matchChanges.push("gog:123");
+  Object.assign(matchJob, {done: 1, review: 1, waiting: 30});
+  await act(async () => t.mock.timers.tick(2000));
+  assert.match(page.content(), /1\/2 · 0 matched · 1 need review · Steam asked for fewer requests\. Resuming in 30 s/);
+  await page.choose("Steam match", "review");
+  assert.match(page.content(), /Showing 1 of 1 games/);
+  assert.match(page.content(), /Café RacerGOGReview match/);
+
+  mappings["legendary:0"] = {heroicKey: "legendary:0", steamAppId: 1145360, matchSource: "auto", confidence: 0.94,
+    steamTitle: "Game 1", shortcutId: null, candidates: [], updatedAt: 3};
+  matchChanges.push("legendary:0");
+  Object.assign(matchJob, {status: "done", phase: "details", done: 1, total: 1, matched: 1, details: 1, waiting: 0,
+    message: "Done. 1 matched, 1 need review, 1 with Steam details."});
+  await act(async () => t.mock.timers.tick(2000));
+  assert.match(page.content(), /Done\. 1 matched, 1 need review, 1 with Steam details\./);
+  assert.ok(page.labels().includes("Match Library"));
+  await page.choose("Steam match", "matched");
+  assert.match(page.content(), /Showing 2 of 2 games/);
+  await page.choose("Steam match", "any");
+  await page.choose("Steam Deck", "verified");
+  assert.match(page.content(), /Showing 2 of 2 games/);
+  await page.click("Reset");
+  assert.match(page.content(), /Showing 32 of 1002 games/);
+
+  // Details for a game that still needs a pick offer the match picker.
+  await page.search("racer elan gog");
+  const card = page.root.find((n) => n.props.className === "dhi-card");
+  await act(async () => card.props.onClick());
+  modals.length = 0;
+  await page.click("Choose Steam Match");
+  assert.equal(modals.length, 1);
+});
+
+test("a delayed Match Library batch preserves same-second manual matches and sync choices", async (t) => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  const {def} = copyFixture(t, [games.at(-2), games[0]]);
+  const panel = await mountElement(t, def.content);
+  const page = await mountElement(t, React.createElement(routes.get("/heroic-library")));
+  await page.click("Match Library");
+  for (const key of ["legendary:0", "gog:123"]) {
+    mappings[key] = {heroicKey: key, steamAppId: null, matchSource: "unmatched", candidates: [], skipSync: false, updatedAt: 2};
+    matchChanges.push(key);
+    await act(async () => t.mock.timers.tick(2000));
+  }
+  // The first result was merged immediately. The second is waiting for the next batch.
+  await page.search("cafe");
+  const card = page.root.find((n) => n.props.className === "dhi-card");
+  await act(async () => card.props.onClick());
+  await page.click("Change Steam Match");
+  const modal = await mountElement(t, modals.at(-1));
+  await modal.click("Café Racer Remastered");
+  await panel.click("Café Racer");
+  await panel.click("Skip in Steam sync");
+  assert.ok(panel.labels().includes("Allow in Steam sync"));
+  assert.match(page.content(), /Manual Steam match #222222/);
+  matchJob.status = "done";
+  await act(async () => t.mock.timers.tick(2000));
+  assert.ok(panel.labels().includes("Allow in Steam sync"));
+  assert.match(page.content(), /Manual Steam match #222222/);
+});
+
+test("Stop Matching waits for the backend to stop between games", async (t) => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  const def = plugin();
+  t.after(() => def.onDismount());
+  const page = await mountElement(t, React.createElement(routes.get("/heroic-library")));
+  await page.click("Match Library");
+  await page.click("Stop Matching");
+  assert.deepEqual(matchCalls, ["start", "cancel"]);
+  const stopping = () => page.root.findAllByType("button").find((b) => text(b) === "Stopping…");
+  assert.equal(stopping().props.disabled, true);
+  await act(async () => t.mock.timers.tick(2000));
+  assert.ok(stopping(), "a running reply keeps the stopping state");
+  Object.assign(matchJob, {status: "cancelled", message: "Stopped. Start again to resume. 0 matched, 0 need review, 0 with Steam details."});
+  await act(async () => t.mock.timers.tick(2000));
+  assert.match(page.content(), /Stopped\. Start again to resume/);
+  assert.ok(page.labels().includes("Match Library"));
 });
 
 test("Native Game Info and existing companion widgets receive matched data without an extra row", async (t) => {
@@ -1133,6 +1563,89 @@ test("Quick Access can start and cancel without a shortcut or native install hoo
   assert.match(panel.content(), /Download cancelled/);
   assert.equal(allApps.length, 1);
   assert.deepEqual(runs, []);
+});
+
+test("a cancelled download offers to delete its partial files after confirmation", async (t) => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  settings.injectIntoNativeLibrary = false;
+  const def = plugin();
+  t.after(() => def.onDismount());
+  const panel = await mountElement(t, def.content);
+  await panel.search("cafe");
+  await panel.choose("Store", "GOG");
+  await panel.click("Café Racer");
+  await panel.click("Install");
+  const dialog = await mountElement(t, modals[0]);
+  await dialog.click("Install");
+  partial = {key: "gog:123", path: "/run/media/deck/SD/Games/Heroic/Test", bytes: 52428800};
+  assert.ok(!panel.labels().some((label) => label.startsWith("Delete partial files")));
+  await panel.click("Cancel download");
+  await act(async () => t.mock.timers.tick(1));
+  await settle();
+  await panel.click("Delete partial files (50.0 MiB)");
+  assert.match(panel.content(), /Delete 50\.0 MiB of downloaded files in \/run\/media\/deck\/SD\/Games\/Heroic\/Test\?/);
+  await panel.click("Keep files");
+  assert.deepEqual(partialDeletes, []);
+
+  // The library page offers the same files for the uninstalled game.
+  const page = await mountElement(t, React.createElement(routes.get("/heroic-library")));
+  await page.search("racer elan gog");
+  const card = page.root.find((n) => n.props.className === "dhi-card");
+  await act(async () => card.props.onClick());
+  await settle();
+  assert.ok(page.labels().includes("Delete partial files (50.0 MiB)"));
+
+  partialError = "These files changed, or Heroic now lists the game. Refresh and check Heroic.";
+  await panel.click("Delete partial files");
+  await panel.click("Delete files");
+  assert.match(panel.content(), /These files changed/);
+  partialError = null;
+  await panel.click("Delete partial files");
+  await panel.click("Delete files");
+  await act(async () => t.mock.timers.tick(0));
+  await settle();
+  assert.deepEqual(partialDeletes, ["gog:123", "gog:123"]);
+  assert.doesNotMatch(panel.content(), /Download cancelled|Delete partial files/);
+});
+
+test("uninstalled cleanup keeps registered games awaiting repair", async t => {
+  const repair = addInstallShortcut("legendary");
+  const uninstalled = addInstallShortcut("gog");
+  const {def, removed} = copyFixture(t, [
+    {...games[123], installed: false, needsRepair: true},
+    {...games.at(-2), installed: false},
+  ]);
+  const panel = await mountElement(t, def.content);
+  assert.ok(panel.labels().includes("Remove Uninstalled Synced (1)"));
+  await panel.click("Remove Uninstalled Synced");
+  assert.deepEqual(removed, [uninstalled.appid]);
+  assert.equal(mappings["legendary:123"].shortcutId, repair.appid);
+  assert.ok(panel.labels().includes("Remove All Plugin-Synced (1)"));
+});
+
+test("uninstalled cleanup rechecks repair state after Steam returns shortcut details", async t => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  const app = addInstallShortcut("legendary");
+  const {def, removed} = copyFixture(t, [{...games[123], installed: false}]);
+  const panel = await mountElement(t, def.content);
+  let reads = 0, finish;
+  t.mock.method(window.SteamClient.Apps, "RegisterForAppDetails", (id, callback) => {
+    // Let the rescan finish, then hold the final verification callback.
+    if (++reads === 2) finish = () => callback(appDetails.get(id));
+    else callback(appDetails.get(id));
+    return {unregister() {}};
+  });
+  await panel.click("Remove Uninstalled Synced");
+  assert.equal(reads, 2);
+  installState.runners = ["legendary"];
+  installState.repair = ["legendary:123"];
+  await act(async () => installManager.InstallApp(app.appid));
+  await settle();
+  await act(async () => finish());
+  assert.match(panel.content(), /Removed 0 plugin-managed shortcuts/);
+  assert.deepEqual(removed, []);
+  assert.equal(mappings["legendary:123"].shortcutId, app.appid);
+  assert.ok(!panel.labels().some(label => label.startsWith("Remove Uninstalled Synced")));
 });
 
 test("cleanup leaves a replacement shortcut alone", async (t) => {
@@ -1727,4 +2240,399 @@ test("a throwing modal Close during dismount does not abort teardown of earlier 
   assert.equal(modals.length, 1);
   assert.doesNotThrow(() => def.onDismount());
   assert.equal(globalThis.window.__HEROIC_INTEGRATION__, undefined);
+});
+
+test("updates show Update dialog for Epic and Update in Heroic for GOG", async (t) => {
+  updates.length = 0;
+  updateStarts.length = 0;
+  download = null;
+  const rows = [
+    {...games[0], key: "legendary:0", title: "Epic Game", installed: true, update: "plugin"},
+    {...games.at(-2), key: "gog:123", title: "GOG Game", installed: true, update: "heroic"},
+  ];
+  const {def} = copyFixture(t, rows);
+  const panel = await mountElement(t, def.content);
+  await panel.click("Epic Game");
+  assert.match(panel.content(), /Update available/);
+  await panel.click("Update");
+  const modal = await mountElement(t, modals.at(-1));
+  assert.match(modal.content(), /1\.0/);
+  assert.match(modal.content(), /1\.1/);
+  await modal.click("Update");
+  assert.deepEqual(updateStarts, [["legendary:0", "upd-1"]]);
+  download = null;
+  await panel.click("Back to library");
+  await panel.click("GOG Game");
+  assert.ok(panel.labels().includes("Update in Heroic"));
+});
+
+test("both browsers block Play during an Epic update and recheck at launch", async (t) => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  const row = {...games[0], title: "Epic Game"};
+  const {def} = copyFixture(t, [row]);
+  const panel = await mountElement(t, def.content);
+  await panel.click("Epic Game");
+  await panel.click("Find Steam shortcut");
+  await panel.click("Add non-Steam shortcut");
+  const page = await mountElement(t, React.createElement(routes.get("/heroic-library")));
+  await act(async () => page.root.find(n => n.props.className === "dhi-card").props.onClick());
+  const play = () => page.root.findAllByType("button").find(b => text(b) === "Play through Heroic");
+  assert.equal(play().props.disabled, false);
+  // Backend changed before the frontend observed the transfer.
+  download = {id: "upd", key: row.key, title: row.title, action: "update", status: "running", percent: 10};
+  await panel.click("Play through Heroic");
+  assert.deepEqual(runs, []);
+  assert.match(panel.content(), /Wait for the update/);
+  await panel.click("Find Steam shortcut");
+  // Start polling as on a frontend reload with a live update.
+  def.onDismount();
+  const reloaded = plugin();
+  t.after(() => reloaded.onDismount());
+  const current = await mountElement(t, reloaded.content);
+  await current.click("Epic Game");
+  await current.click("Find Steam shortcut");
+  assert.ok(!current.labels().includes("Play through Heroic"));
+  const details = await mountElement(t, React.createElement(routes.get("/heroic-library")));
+  await act(async () => details.root.find(n => n.props.className === "dhi-card").props.onClick());
+  const button = () => details.root.findAllByType("button").find(b => text(b) === "Play through Heroic");
+  assert.equal(button().props.disabled, true);
+  download.status = "cancelling";
+  await act(async () => t.mock.timers.tick(1000));
+  assert.equal(button().props.disabled, true);
+  download.status = "done";
+  await act(async () => t.mock.timers.tick(1000));
+  assert.equal(button().props.disabled, false);
+  await current.click("Play through Heroic");
+  assert.equal(runs.length, 1);
+});
+
+test("an interrupted update offers retry in both browsers without Play or Install", async t => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  const row = {...games[0], title: "Epic Game", update: "plugin"};
+  const {def} = copyFixture(t, [row]);
+  const panel = await mountElement(t, def.content);
+  await panel.click("Epic Game");
+  await panel.click("Update");
+  const dialog = await mountElement(t, modals.at(-1));
+  await dialog.click("Update");
+  installState.runners = ["legendary"];
+  installState.repair = [row.key];
+  installState.updates = {[row.key]: "plugin"};
+  Object.assign(download, {status: "cancelled", message: "Update cancelled."});
+  await act(async () => t.mock.timers.tick(1000));
+  await settle();
+  const page = await mountElement(t, React.createElement(routes.get("/heroic-library")));
+  await act(async () => page.root.find(n => n.props.className === "dhi-card").props.onClick());
+  for (const browser of [panel, page]) {
+    assert.match(browser.content(), /Update incomplete/);
+    assert.ok(browser.labels().includes("Retry update"));
+    assert.ok(!browser.labels().some(label => label.includes("Play") || label === "Install"));
+  }
+  await page.click("Retry update");
+  const retry = await mountElement(t, modals.at(-1));
+  await retry.click("Update");
+  installState.repair = [];
+  installState.installed[row.key] = {installSizeBytes: plan.disk};
+  installState.updates = {};
+  download.status = "done";
+  await act(async () => t.mock.timers.tick(1000));
+  await settle();
+  assert.ok(page.labels().includes("Add Shortcut & Play"));
+  assert.ok(!panel.labels().includes("Retry update"));
+});
+
+test("a missed queue completion reconciles managed options even when the next job fails", async t => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  const app = addInstallShortcut("gog");
+  const first = {...games.at(-2)}, second = {...games[0], installed: false};
+  download = {id: "a", key: first.key, title: first.title, status: "running", percent: 42, message: ""};
+  downloadQueue.queue = [{id: "b", key: second.key, title: second.title, driveName: "Internal"}];
+  const {def} = copyFixture(t, [first, second]);
+  await mountElement(t, def.content);
+  first.installed = true;
+  installState.installed[first.key] = {installSizeBytes: plan.disk};
+  download = {id: "b", key: second.key, title: second.title, status: "running", percent: 3, message: ""};
+  downloadQueue.queue = [];
+  await act(async () => t.mock.timers.tick(3000));
+  download.status = "failed";
+  await act(async () => t.mock.timers.tick(1000));
+  await act(async () => t.mock.timers.tick(30000));
+  assert.equal(app.installed, true);
+  assert.deepEqual(writes, [[app.appid, 'run com.heroicgameslauncher.hgl --no-gui "heroic://launch?appName=123&runner=gog"']]);
+});
+
+test("native Install uses a newly discovered failed registration for the repair dialog", async t => {
+  const app = addInstallShortcut("nile");
+  const {def} = copyFixture(t, [{...games.at(-1), installed: false}]);
+  await mountElement(t, def.content);
+  installState.runners = ["nile"];
+  installState.repair = ["nile:123"];
+  planError = "Needs repair";
+  await act(async () => installManager.InstallApp(app.appid));
+  const dialog = await mountElement(t, modals.at(-1));
+  assert.deepEqual(dialog.labels(), ["Open Heroic to repair", "Cancel"]);
+  assert.deepEqual(prepares, []);
+  await dialog.click("Open Heroic to repair");
+  assert.deepEqual(runs, []);
+});
+
+test("native fallback rechecks repair state after the dialog opens", async t => {
+  const app = addInstallShortcut("nile");
+  const {def} = copyFixture(t, [{...games.at(-1), installed: false}]);
+  await mountElement(t, def.content);
+  installState.runners = ["nile"];
+  await act(async () => installManager.InstallApp(app.appid));
+  const dialog = await mountElement(t, modals.at(-1));
+  installState.repair = ["nile:123"];
+  await dialog.click("Open Heroic instead");
+  assert.deepEqual(runs, []);
+  assert.match(dialog.content(), /repair or uninstall/);
+});
+
+test("an early GOG update survives the initial library scan", async t => {
+  const gate = Promise.withResolvers();
+  libraryGate = gate.promise;
+  settings.injectIntoNativeLibrary = false;
+  checkedUpdates = {"gog:123": "heroic"};
+  const {def} = copyFixture(t, [{...games.at(-2), installed: true}]);
+  const panel = await mountElement(t, def.content);
+  assert.equal(updateChecks, 1);
+  await act(async () => gate.resolve());
+  assert.equal(libraryCalls, 1);
+  await panel.click("Café Racer");
+  assert.ok(panel.labels().includes("Update in Heroic"));
+});
+
+test("GOG checks retry after offline startup, on manual refresh and stop on unload", async t => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  updateCheckOffline = true;
+  const {def} = copyFixture(t, [{...games.at(-2), installed: true}]);
+  const panel = await mountElement(t, def.content);
+  assert.equal(updateChecks, 1);
+  updateCheckOffline = false;
+  await act(async () => t.mock.timers.tick(30 * 60 * 1000));
+  assert.equal(updateChecks, 2);
+  await panel.click("Refresh local cache");
+  assert.equal(updateChecks, 3);
+  const page = await mountElement(t, React.createElement(routes.get("/heroic-library")));
+  await page.click("Refresh");
+  assert.equal(updateChecks, 4);
+  def.onDismount();
+  await act(async () => t.mock.timers.tick(7 * 3600 * 1000));
+  assert.equal(updateChecks, 4);
+});
+
+test("installing a second game during an active download queues it and allows removal", async (t) => {
+  queuedAdds.length = 0;
+  downloadQueue = {queue: [], skipped: []};
+  download = {
+    id: "active-1", key: "legendary:0", title: "Game 1", path: "/test",
+    download: 1000, percent: 25, received: 250, speed: 100, eta: "00:01:00",
+    status: "running", message: "",
+  };
+  t.after(() => { download = null; downloadQueue = {queue: [], skipped: []}; });
+  const {def} = copyFixture(t, [
+    {...games[0], installed: true},
+    {...games.at(-2), installed: false},
+  ]);
+  const panel = await mountElement(t, def.content);
+  await panel.click("Café Racer");
+  await panel.click("Install");
+  const modal = await mountElement(t, modals.at(-1));
+  assert.match(modal.content(), /Queue Café Racer/);
+  await modal.click("Add to queue");
+  assert.equal(queuedAdds.length, 1);
+  assert.equal(queuedAdds[0][0], "gog:123");
+  assert.match(panel.content(), /Queued \(1\)/);
+  await panel.click("Remove");
+  assert.equal(downloadQueue.queue.length, 0);
+});
+
+for (const connected of [true, false]) {
+  test(`queued retry uses only the original drive, connected=${connected}`, async t => {
+    const row = {...games.at(-2), installed: false};
+    const path = connected ? plan.drives[1].path : "/unplugged";
+    partial = {key: row.key, path: `${path}/${plan.folder}`, bytes: 1024};
+    download = {id: "active", key: "legendary:0", title: "Other", download: 10, status: "running", percent: 1};
+    const {def} = copyFixture(t, [games[0], row]);
+    const panel = await mountElement(t, def.content);
+    await panel.click("Café Racer");
+    await panel.click("Install");
+    const dialog = await mountElement(t, modals.at(-1));
+    if (connected) {
+      await dialog.click("Add to queue");
+      assert.deepEqual(queuedAdds, [[row.key, "card", null]]);
+    } else {
+      assert.match(dialog.content(), /Reconnect the original drive/);
+      assert.ok(!dialog.labels().includes("Add to queue"));
+    }
+  });
+}
+
+test("Install between queued downloads offers the queue, not a refused install", async (t) => {
+  download = {id: "first", key: "legendary:0", title: "First", download: 10, status: "done", percent: 100, message: ""};
+  downloadQueue = {queue: [{id: "second", key: "legendary:1", title: "Second", driveName: "Internal storage"}], skipped: []};
+  t.after(() => { download = null; downloadQueue = {queue: [], skipped: []}; });
+  const {def} = copyFixture(t, [games[0], games[1], {...games.at(-2), installed: false}]);
+  const panel = await mountElement(t, def.content);
+  await settle();
+  assert.match(panel.content(), /Queued \(1\)/);
+  await panel.click("Café Racer");
+  await panel.click("Install");
+  const modal = await mountElement(t, modals.at(-1));
+  assert.match(modal.content(), /Heroic is busy/);
+  assert.equal(prepares.length, 0);
+  await modal.click("Add to queue");
+  assert.equal(queuedAdds.length, 1);
+  assert.equal(queuedAdds[0][0], "gog:123");
+});
+
+test("the last queued download stays tracked through preparation and a change between polls", async (t) => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  download = {id: "first", key: "legendary:0", title: "First", download: 10, status: "running", percent: 55, message: ""};
+  const item = {id: "second", key: "gog:123", title: "Last", driveName: "Internal storage"};
+  downloadQueue.queue.push(item);
+  const {def} = copyFixture(t, [games[0], games.at(-2)]);
+  const panel = await mountElement(t, def.content);
+  download.status = "done";
+  await act(async () => t.mock.timers.tick(1000));
+  await act(async () => t.mock.timers.tick(1000));
+  assert.match(panel.content(), /Queued \(1\)/);
+  // The queue snapshot has advanced while a separate status read still sees the old job.
+  downloadQueue = {queue: [], skipped: [], job: {...item, download: 10, status: "running", percent: 25, message: ""}};
+  await act(async () => t.mock.timers.tick(1000));
+  assert.match(panel.content(), /Heroic · Last/);
+  assert.ok(panel.labels().includes("Cancel download"));
+  download = downloadQueue.job;
+  download.percent = 80;
+  await act(async () => t.mock.timers.tick(1000));
+  assert.match(panel.content(), /80\.0%/);
+});
+
+test("native Add to queue rechecks the shortcut when confirming", async (t) => {
+  download = {id: "first", key: "legendary:0", title: "First", download: 10, status: "running", percent: 55, message: ""};
+  const app = addInstallShortcut("gog");
+  const {def} = copyFixture(t, [games[0], games.at(-2)]);
+  await mountElement(t, def.content);
+  await act(async () => installManager.InstallApp(app.appid));
+  const modal = await mountElement(t, modals.at(-1));
+  appDetails.get(app.appid).strLaunchOptions = 'run com.heroicgameslauncher.hgl "heroic://launch?appName=900&runner=gog"';
+  await modal.click("Add to queue");
+  assert.deepEqual(queuedAdds, []);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(runs, []);
+  assert.match(modal.content(), /shortcut/i);
+});
+
+test("settings rematch button starts background rematch for unmatched and ambiguous games", async (t) => {
+  matchCalls.length = 0;
+  matchJob = {id: "", status: "idle"};
+  const {def} = copyFixture(t, games.slice(-2));
+  const panel = await mountElement(t, def.content);
+  await panel.click("Settings & Diagnostics");
+  const modal = await mountElement(t, modals.at(-1));
+  await modal.click("Re-match Unmatched & Ambiguous");
+  assert.ok(matchCalls.includes("rematch"));
+  assert.match(modal.content(), /Re-matching 3 games in the background/);
+});
+
+test("bulk sync skips uninstalled non-game extras and reports the count", async (t) => {
+  const rows = [
+    {key: "legendary:real", title: "Real Game", runner: "legendary", store: "Epic", id: "real", installed: false, modified: 1},
+    {key: "legendary:ARKDevKit", title: "ARK ModKit (UE4)", runner: "legendary", store: "Epic", id: "ARKDevKit", installed: false, modified: 1},
+    {key: "legendary:ost", title: "Q.U.B.E. 2 Soundtrack", runner: "legendary", store: "Epic", id: "ost", installed: false, modified: 1},
+    {key: "legendary:beta", title: "KillingFloor2Beta", runner: "legendary", store: "Epic", id: "beta", installed: false, modified: 1},
+  ];
+  const {created, def} = copyFixture(t, rows);
+  const panel = await mountElement(t, def.content);
+  await panel.click("Sync All Heroic Games (4)");
+  assert.equal(created.length, 1);
+  assert.match(panel.content(), /3 non-game extras skipped/);
+});
+
+test("skip in Steam sync excludes a game from bulk sync and persists via Quick Access", async (t) => {
+  const row = {
+    key: "legendary:content",
+    title: "Death Stranding Content",
+    runner: "legendary",
+    store: "Epic",
+    id: "content",
+    installed: false,
+    modified: 1,
+  };
+  delete mappings[row.key];
+  t.after(() => { delete mappings[row.key]; });
+  const {created, def} = copyFixture(t, [row]);
+  const panel = await mountElement(t, def.content);
+  await panel.click("Death Stranding Content");
+  await panel.click("Skip in Steam sync");
+  assert.equal(mappings[row.key].skipSync, true);
+  await panel.click("Back to library");
+  await panel.click("Sync All Heroic Games (1)");
+  assert.equal(created.length, 0);
+  assert.match(panel.content(), /1 non-game extra skipped/);
+});
+
+test("explicit skips prevent installed games getting a shortcut in either sync mode", async (t) => {
+  const {created, def} = copyFixture(t, [games[0]]);
+  const panel = await mountElement(t, def.content);
+  await panel.click("Game 1");
+  await panel.click("Skip in Steam sync");
+  await panel.click("Back to library");
+  await panel.click("Sync Installed to Steam (1)");
+  await panel.click("Sync All Heroic Games (1)");
+  assert.deepEqual(created, []);
+});
+
+test("explicitly allowing a soundtrack overrides the automatic filter and bulk review suggestion", async (t) => {
+  const row = {...games.at(-2), title: "Game Soundtrack"};
+  mappings[row.key] = {heroicKey: row.key, matchSource: "unmatched", steamAppId: null, skipSync: true, updatedAt: 1};
+  const {created, def} = copyFixture(t, [row]);
+  const panel = await mountElement(t, def.content);
+  await panel.click("Game Soundtrack");
+  await panel.click("Allow in Steam sync");
+  await panel.click("Back to library");
+  await panel.click("Sync All Heroic Games (1)");
+  assert.equal(created.length, 1);
+  const page = await mountElement(t, React.createElement(routes.get("/heroic-library")));
+  await page.choose("Steam match", "review");
+  assert.doesNotMatch(page.content(), /Skip non-games from sync/);
+});
+
+test("non-game extras that bulk sync skips filter as skipped; Needs review offers to skip the rest", async (t) => {
+  const ostKey = "legendary:ost-review";
+  const review = (heroicKey) => ({
+    heroicKey,
+    steamAppId: null,
+    matchSource: "ambiguous",
+    confidence: 0.8,
+    steamTitle: null,
+    shortcutId: null,
+    candidates: [],
+    updatedAt: 1,
+  });
+  mappings[ostKey] = review(ostKey);
+  t.after(() => { delete mappings[ostKey]; });
+  // An extra with a shortcut is not skipped automatically.
+  const gog = games.find((g) => g.key === "gog:123");
+  mappings["gog:123"] = review("gog:123");
+  addInstallShortcut("gog");
+  copyFixture(t, [
+    {key: ostKey, title: "Q.U.B.E. 2 Soundtrack", runner: "legendary", store: "Epic", id: "ost-review", installed: false, modified: 1},
+    {...gog, title: "Café Racer Soundtrack", installed: false},
+  ]);
+  const page = await mountElement(t, React.createElement(routes.get("/heroic-library")));
+  // Bulk sync, Quick Access and the detail view skip an uninstalled extra with no shortcut.
+  await page.choose("Steam match", "skipped");
+  assert.match(page.content(), /Showing 1 of 1 games/);
+  assert.match(page.content(), /Q\.U\.B\.E\. 2 SoundtrackEpicSkipped/);
+  await page.choose("Steam match", "review");
+  assert.match(page.content(), /Showing 1 of 1 games/);
+  assert.match(page.content(), /Café Racer Soundtrack/);
+  assert.match(page.content(), /Skip non-games from sync \(1\)/);
+  await page.click("Skip non-games from sync (1)");
+  assert.equal(mappings["gog:123"].skipSync, true);
+  assert.match(page.content(), /No games match these filters/);
+  await page.choose("Steam match", "skipped");
+  assert.match(page.content(), /Showing 2 of 2 games/);
 });

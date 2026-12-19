@@ -117,10 +117,25 @@ export function installHeroicHandoff(host: NativeSteamHost) {
     requests.add(id);
     const key = heroicKeyOf(game);
     try {
-      if (activeDownload()) return showInstaller({ host, game });
+      const verify = async () => {
+        await verifiedShortcutOptions(host, id, game);
+        const live = getHeroicGameByShortcutId(id);
+        if (
+          disposed ||
+          !live ||
+          heroicKeyOf(live) !== key ||
+          getSession().liveShortcuts[key] !== id ||
+          live.installed
+        )
+          throw Error("Shortcut changed. Refresh your library.");
+      };
+      if (activeDownload()) {
+        await verify();
+        return showInstaller({ host, game, verify });
+      }
       const state = await refresh();
       if (disposed || !getNativeRegistrySnapshot().enabled) return;
-      const current = getHeroicGameByShortcutId(id);
+      let current = getHeroicGameByShortcutId(id);
       if (!current || heroicKeyOf(current) !== key)
         throw Error("Shortcut changed. Refresh your library.");
       if (state.queued.includes(key)) {
@@ -135,29 +150,24 @@ export function installHeroicHandoff(host: NativeSteamHost) {
         if (disposed) return;
         if (!fresh || fresh.installed)
           throw Error("Installation changed. Refresh your Heroic library.");
+        current = fresh;
       }
       if (current.installed || state.installed[key])
         return notify(game, "Already installed. Select Play.");
       if (getSession().capabilities?.installMode !== "flatpak")
         throw Error("Open Heroic to install this game.");
-      const verify = async () => {
-        await verifiedShortcutOptions(host, id, game);
-        const live = getHeroicGameByShortcutId(id);
-        if (
-          disposed ||
-          !live ||
-          heroicKeyOf(live) !== key ||
-          getSession().liveShortcuts[key] !== id ||
-          live.installed
-        )
-          throw Error("Shortcut changed. Refresh your library.");
-      };
       await verify();
       showInstaller({
         host,
-        game,
+        game: current,
         verify,
         fallback: async () => {
+          const latest = await refresh();
+          if (latest.repair?.includes(key))
+            throw Error("Open Heroic to repair or uninstall this game.");
+          if (latest.installed[key] || latest.queued.includes(key))
+            throw Error("Installation changed. Refresh your Heroic library.");
+          await verify();
           await host.SteamClient.Apps.RunGame(
             shortcutGameId(host, id),
             "",
